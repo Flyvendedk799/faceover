@@ -114,9 +114,13 @@ class ObjectDetection:
     confidence: float
     bbox: BBox
     class_id: int = 0
+    track_id: Optional[str] = None
+    source_label: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.confidence = max(0.0, min(1.0, self.confidence))
+        if self.source_label is None:
+            self.source_label = self.label
 
 
 @dataclass

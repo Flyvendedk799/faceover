@@ -250,6 +250,7 @@ class HudRenderer:
         label: str,
         region: str = "center",
         color: tuple[int, int, int] = HUD_PRIMARY,
+        bbox: BBox | None = None,
     ) -> None:
         """Add an AI-controlled highlight box on the HUD."""
         self._highlights = [h for h in self._highlights if not h.is_dead]
@@ -257,7 +258,7 @@ class HudRenderer:
             self._highlights.pop(0)
         self._highlights.append(
             HighlightBox(label, region=region, color=color,
-                         frame_w=self._width, frame_h=self._height)
+                         frame_w=self._width, frame_h=self._height, bbox=bbox)
         )
 
     def update(

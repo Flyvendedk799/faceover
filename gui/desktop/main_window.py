@@ -589,8 +589,10 @@ class MainWindow(QMainWindow):
         """Show memory system activity on the HUD."""
         self._hud.add_toast(activity, icon="*", color=(255, 136, 0))  # blue
 
-    @pyqtSlot(str, str)
-    def set_object_label_override(self, yolo_label: str, custom_label: str) -> None:
+    @pyqtSlot(str, str, str)
+    def set_object_label_override(
+        self, yolo_label: str, custom_label: str, track_id: str = ""
+    ) -> None:
         """Override a YOLO label with a custom name from GPT-4o Vision.
 
         Forwards to the ObjectTracker which persists the override for
@@ -599,7 +601,9 @@ class MainWindow(QMainWindow):
         """
         # Forward to the processor's object tracker if available.
         if self._obj_tracker_ref is not None:
-            self._obj_tracker_ref.set_label_override(yolo_label, custom_label)
+            self._obj_tracker_ref.set_label_override(
+                yolo_label, custom_label, track_id=track_id or None
+            )
 
     @pyqtSlot(str, str, str)
     def show_ai_highlight(self, label: str, region: str, color_name: str) -> None:
@@ -612,7 +616,18 @@ class MainWindow(QMainWindow):
             "red": (0, 100, 255),
         }
         color = color_map.get(color_name, (255, 212, 0))
-        self._hud.add_highlight(label, region=region, color=color)
+        bbox = None
+        if region.startswith("bbox:"):
+            try:
+                _, coords = region.split(":", 1)
+                x1, y1, x2, y2 = [int(v) for v in coords.split(",")]
+                from core.types import BBox
+
+                bbox = BBox(x1, y1, x2, y2)
+                region = "center"
+            except Exception:
+                bbox = None
+        self._hud.add_highlight(label, region=region, color=color, bbox=bbox)
 
     @pyqtSlot(str, str)
     def show_ai_notification(self, text: str, color_name: str) -> None:

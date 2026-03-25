@@ -77,6 +77,28 @@ class TestSessionLabelOverride:
         result = t.update([_obj("cup", x1=110)])
         assert result[0].label == "My Mug"
 
+    def test_track_specific_override_only_updates_target_track(self):
+        t = ObjectTracker()
+        # Build two stable tracks.
+        for i in range(3):
+            t.update([
+                _obj("bottle", x1=100 + i * 2, x2=180 + i * 2),
+                _obj("cup", x1=300 + i * 2, x2=380 + i * 2),
+            ])
+        result = t.update([
+            _obj("bottle", x1=106, x2=186),
+            _obj("cup", x1=306, x2=386),
+        ])
+        bottle_track = next(obj.track_id for obj in result if obj.source_label == "bottle")
+        t.set_label_override("bottle", "Pepsi Can", track_id=bottle_track)
+        result = t.update([
+            _obj("bottle", x1=108, x2=188),
+            _obj("cup", x1=308, x2=388),
+        ])
+        labels = {obj.source_label: obj.label for obj in result}
+        assert labels["bottle"] == "Pepsi Can"
+        assert labels["cup"] == "cup"
+
 
 class TestObjectExpiry:
     def test_object_expires_after_no_detection(self):

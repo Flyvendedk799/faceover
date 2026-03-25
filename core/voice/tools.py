@@ -8,14 +8,17 @@ the Realtime API to the local ``FaceRepository`` and live scene state.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
+import re
 import time
 from collections import deque
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
+import config
 from core.db.repository import FaceRepository
 from core.types import SceneState, TrackedFace
 
@@ -503,6 +506,7 @@ class ToolExecutor:
 
         self._call_times: deque[float] = deque(maxlen=30)
         self._max_calls_per_second: float = 10.0
+        self._recent_calls: dict[str, float] = {}
 
         self._handlers: Dict[str, Callable[..., str]] = {
             "get_visible_faces": self._handle_get_visible_faces,
@@ -574,6 +578,39 @@ class ToolExecutor:
 
         logger.warning("Unknown tool requested: %s", tool_name)
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
+
+    async def execute_async(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        *,
+        executor: concurrent.futures.Executor,
+    ) -> str:
+        """Async execution entrypoint used by the voice loop."""
+        if self._is_debounced(tool_name, arguments):
+            return json.dumps({"success": True, "message": "Skipped duplicate tool call."})
+
+        if tool_name == "describe_scene":
+            return await self._describe_scene_async_impl(**arguments)
+        if tool_name == "analyze_image":
+            return await self._analyze_image_async_impl(**arguments)
+
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(executor, self.execute, tool_name, arguments)
+
+    def _is_debounced(self, tool_name: str, arguments: Dict[str, Any]) -> bool:
+        fingerprint = f"{tool_name}:{json.dumps(arguments, sort_keys=True, default=str)}"
+        now = time.monotonic()
+        self._recent_calls = {
+            key: ts
+            for key, ts in self._recent_calls.items()
+            if now - ts <= config.TOOL_DEBOUNCE_WINDOW_S
+        }
+        if fingerprint in self._recent_calls:
+            logger.debug("Debounced duplicate tool call: %s", fingerprint)
+            return True
+        self._recent_calls[fingerprint] = now
+        return False
 
     # ─────────────────────────────────────────────── individual handlers
 
@@ -873,6 +910,40 @@ class ToolExecutor:
             logger.exception("analyze_image tool failed")
             return json.dumps({"error": f"Image analysis failed: {exc}"})
 
+    async def _describe_scene_async_impl(self, question: str = "") -> str:
+        if self._scene_analyzer is None:
+            return json.dumps({"error": "Scene analyzer not available."})
+        if self._get_frame is None:
+            return json.dumps({"error": "Camera frame not available."})
+
+        frame = self._get_frame()
+        if frame is None:
+            return json.dumps({"error": "No camera frame available right now."})
+
+        try:
+            description = await self._scene_analyzer.analyze(frame, question)
+            return json.dumps({"description": description})
+        except Exception as exc:
+            logger.exception("describe_scene async tool failed")
+            return json.dumps({"error": f"Scene analysis failed: {exc}"})
+
+    async def _analyze_image_async_impl(self, question: str) -> str:
+        if self._scene_analyzer is None:
+            return json.dumps({"error": "Scene analyzer not available."})
+        if self._get_frame is None:
+            return json.dumps({"error": "Camera frame not available."})
+
+        frame = self._get_frame()
+        if frame is None:
+            return json.dumps({"error": "No camera frame available right now."})
+
+        try:
+            analysis = await self._scene_analyzer.analyze(frame, question)
+            return json.dumps({"analysis": analysis})
+        except Exception as exc:
+            logger.exception("analyze_image async tool failed")
+            return json.dumps({"error": f"Image analysis failed: {exc}"})
+
     # ── Object memory tools ─────────────────────────────────────────────
 
     # YOLO classes that often get confused with each other.
@@ -887,37 +958,44 @@ class ToolExecutor:
     }
 
     def _handle_save_object(
-        self, yolo_label: str, custom_name: str, notes: str = ""
+        self,
+        yolo_label: str,
+        custom_name: str,
+        notes: str = "",
+        track_id: str = "",
+        persistence: str = "persistent_alias",
     ) -> str:
+        validated_name = self._validate_object_name(custom_name)
+        if validated_name is None:
+            return json.dumps({"error": "That object name is too ambiguous to save safely."})
         try:
-            obj_id = self._repo.save_known_object(yolo_label, custom_name, notes)
-            # Also save for all similar YOLO classes that might detect the same object.
-            similar = self._YOLO_SIMILAR_CLASSES.get(yolo_label, [])
-            for sim_label in similar:
-                try:
-                    self._repo.save_known_object(sim_label, custom_name, notes)
-                    self._repo.save_correction(sim_label, custom_name, context="save_object_similar")
-                except Exception:
-                    pass
+            if persistence == "track_only" and not track_id:
+                return json.dumps({"error": "track_id is required for track_only saves."})
+
+            obj_id = None
+            if persistence != "track_only":
+                obj_id = self._repo.save_known_object(yolo_label, validated_name, notes)
             # Record as a correction for the Vision Agent's learning.
             try:
-                self._repo.save_correction(yolo_label, custom_name, context="save_object")
+                if persistence != "track_only":
+                    self._repo.save_correction(yolo_label, validated_name, context="save_object")
             except Exception:
                 pass
             # Set the label override for ALL similar classes immediately.
             if self._on_label_override is not None:
                 try:
-                    self._on_label_override(yolo_label, custom_name)
-                    for sim_label in similar:
-                        self._on_label_override(sim_label, custom_name)
+                    if track_id:
+                        self._on_label_override(yolo_label, validated_name, track_id)
+                    else:
+                        self._on_label_override(yolo_label, validated_name)
                 except Exception:
                     pass
             logger.info("Saved object: '%s' → '%s' (id=%d) + %d similar classes",
-                        yolo_label, custom_name, obj_id, len(similar))
+                        yolo_label, validated_name, obj_id, 0)
             return json.dumps({
                 "success": True,
                 "object_id": obj_id,
-                "message": f"Saved '{custom_name}'. I'll remember it next time!",
+                "message": f"Saved '{validated_name}'.",
             })
         except Exception as exc:
             logger.exception("save_object failed")
@@ -1103,20 +1181,33 @@ class ToolExecutor:
                 return
 
     def _handle_highlight_object(
-        self, label: str, region: str = "center", color: str = "cyan"
+        self,
+        label: str,
+        region: str = "center",
+        color: str = "cyan",
+        track_id: str = "",
     ) -> str:
-        # Set label override so the green YOLO tracking box shows this name.
-        if self._on_label_override is not None:
-            self._apply_label_override(label)
-        # Show a toast notification instead of a separate overlay box.
-        if self._on_notification is not None:
+        obj = self._resolve_object_reference(label=label, region=region, track_id=track_id)
+        if obj is not None and self._on_highlight is not None:
+            bbox_region = f"bbox:{obj.bbox.x1},{obj.bbox.y1},{obj.bbox.x2},{obj.bbox.y2}"
             try:
-                self._on_notification(f"Identified: {label}", color)
+                self._on_highlight(label, bbox_region, color)
             except Exception:
-                pass
+                logger.exception("highlight callback failed")
+            return json.dumps({
+                "success": True,
+                "message": f"Highlighted '{label}' on tracked object.",
+                "track_id": obj.track_id,
+            })
+
+        if self._on_highlight is not None:
+            try:
+                self._on_highlight(label, region, color)
+            except Exception:
+                logger.exception("highlight callback failed")
         return json.dumps({
             "success": True,
-            "message": f"Labeled '{label}' on tracking box.",
+            "message": f"Highlighted '{label}' in {region}.",
         })
 
     def _handle_show_notification(
@@ -1141,3 +1232,73 @@ class ToolExecutor:
             if face.track_id == track_id:
                 return face
         return None
+
+    def _resolve_object_reference(
+        self,
+        *,
+        label: str = "",
+        region: str = "",
+        track_id: str = "",
+    ):
+        scene = self._get_scene()
+        if track_id:
+            for obj in scene.objects:
+                if obj.track_id == track_id:
+                    return obj
+
+        candidates = list(scene.objects)
+        if label:
+            label_l = label.lower()
+            matching = [
+                obj for obj in candidates
+                if label_l in obj.label.lower() or label_l in (obj.source_label or "").lower()
+            ]
+            if matching:
+                candidates = matching
+
+        if not candidates:
+            return None
+
+        if region:
+            region_l = region.lower()
+            regional = [
+                obj for obj in candidates
+                if region_l in self._zone_names(obj)
+            ]
+            if regional:
+                candidates = regional
+
+        return max(candidates, key=lambda obj: obj.confidence)
+
+    @staticmethod
+    def _zone_names(obj) -> set[str]:
+        zone = SceneState._zone(obj.bbox)
+        zones = {zone}
+        if "-" in zone:
+            vertical, horizontal = zone.split("-", 1)
+            zones.update({vertical, horizontal})
+        return zones
+
+    @staticmethod
+    def _validate_object_name(name: str) -> Optional[str]:
+        cleaned = re.sub(r"\s+", " ", name.strip()).strip(" .,:;!?\t")
+        if not cleaned or len(cleaned) > 24:
+            return None
+        bad_terms = {
+            "behind",
+            "left side",
+            "right side",
+            "in the scene",
+            "image",
+            "bedding",
+            "background",
+            "person",
+            "there is",
+            "there are",
+        }
+        lower = cleaned.lower()
+        if any(term in lower for term in bad_terms):
+            return None
+        if len(cleaned.split()) > 3:
+            return None
+        return cleaned

@@ -66,6 +66,7 @@ class RealtimeSession:
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._connected = False
         self._should_run = False
+        self._disconnect_notified = False
 
         # ── Callbacks (set by the owner) ──────────────────────────────
         self.on_audio: Optional[AudioCallback] = None
@@ -125,6 +126,7 @@ class RealtimeSession:
             close_timeout=5,
         )
         self._connected = True
+        self._disconnect_notified = False
         logger.info("WebSocket connected")
 
         if self.on_connected:
@@ -147,7 +149,8 @@ class RealtimeSession:
         self._response_has_audio = False
         logger.info("WebSocket disconnected")
 
-        if self.on_disconnected:
+        if self.on_disconnected and not self._disconnect_notified:
+            self._disconnect_notified = True
             _safe_call(self.on_disconnected)
 
     @property
@@ -272,6 +275,9 @@ class RealtimeSession:
                 await self._receive_loop()
                 # Successful receive loop means connection was alive; reset counter.
                 attempt = 0
+            except asyncio.CancelledError:
+                logger.debug("Realtime receive loop cancelled during shutdown")
+                break
             except websockets.exceptions.ConnectionClosedError as exc:
                 logger.warning("WebSocket closed unexpectedly: %s", exc)
             except websockets.exceptions.ConnectionClosedOK:
@@ -287,7 +293,8 @@ class RealtimeSession:
             self._is_speaking = False
             self._is_thinking = False
             self._response_has_audio = False
-            if self.on_disconnected:
+            if self.on_disconnected and not self._disconnect_notified:
+                self._disconnect_notified = True
                 _safe_call(self.on_disconnected)
 
             if attempt >= self._max_retries:
@@ -330,6 +337,8 @@ class RealtimeSession:
             try:
                 event = json.loads(raw)
                 await self._handle_event(event)
+            except asyncio.CancelledError:
+                raise
             except json.JSONDecodeError:
                 logger.warning("Received non-JSON message (len=%d)", len(raw))
             except Exception:

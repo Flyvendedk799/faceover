@@ -55,6 +55,7 @@ class CameraThread(QThread):
         self._running = False
         self._cap: Optional[cv2.VideoCapture] = None
         self._pending_switch: Optional[int] = None
+        self._measured_fps: float = 0.0
 
     # ── public API ────────────────────────────────────────────────
 
@@ -86,6 +87,10 @@ class CameraThread(QThread):
     @property
     def camera_index(self) -> int:
         return self._camera_index
+
+    @property
+    def measured_fps(self) -> float:
+        return self._measured_fps or float(self._target_fps)
 
     def stop(self) -> None:
         """Signal the capture loop to stop.
@@ -189,6 +194,8 @@ class CameraThread(QThread):
 
         consecutive_failures = 0
         max_consecutive_failures = 30  # ~1 second at 30fps
+        fps_window_start = time.monotonic()
+        frames = 0
 
         while self._running:
             # Check for pending camera switch (non-blocking hot-swap).
@@ -216,6 +223,12 @@ class CameraThread(QThread):
 
             consecutive_failures = 0
             self.frame_ready.emit(frame)
+            frames += 1
+            now = time.monotonic()
+            if now - fps_window_start >= 1.0:
+                self._measured_fps = frames / (now - fps_window_start)
+                frames = 0
+                fps_window_start = now
 
             # Note: cap.read() already blocks until the next frame is
             # ready from the camera driver, so no explicit sleep is needed.

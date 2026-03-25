@@ -1,0 +1,8 @@
+{
+  "camera_fps": 30,
+  "camera_height": 480,
+  "camera_width": 640,
+  "last_runtime_provider": "cpu",
+  "performance_mode": "safe",
+  "preferred_camera_index": null
+}

@@ -853,17 +853,24 @@ class HighlightBox:
         color: tuple[int, int, int] = HUD_PRIMARY,
         frame_w: int = 640,
         frame_h: int = 480,
+        bbox: Optional[BBox] = None,
     ) -> None:
         self.label = label
         self.color = color
         self._age: float = 0.0
         self._dead = False
 
-        fracs = self._REGIONS.get(region, self._REGIONS["center"])
-        self._x1 = int(fracs[0] * frame_w)
-        self._y1 = int(fracs[1] * frame_h)
-        self._x2 = int(fracs[2] * frame_w)
-        self._y2 = int(fracs[3] * frame_h)
+        if bbox is not None:
+            self._x1 = bbox.x1
+            self._y1 = bbox.y1
+            self._x2 = bbox.x2
+            self._y2 = bbox.y2
+        else:
+            fracs = self._REGIONS.get(region, self._REGIONS["center"])
+            self._x1 = int(fracs[0] * frame_w)
+            self._y1 = int(fracs[1] * frame_h)
+            self._x2 = int(fracs[2] * frame_w)
+            self._y2 = int(fracs[3] * frame_h)
 
     @property
     def is_dead(self) -> bool:

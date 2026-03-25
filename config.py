@@ -20,7 +20,7 @@ TEXT_MODEL = "gpt-4o-mini"
 CAMERA_INDEX = 0
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
-CAMERA_FPS = 60
+CAMERA_FPS = 30
 
 # ── Face Detection ─────────────────────────────────────────────────
 FACE_DETECT_INTERVAL = 5          # Run full detection every N frames
@@ -62,11 +62,14 @@ OBJECT_MIN_CONSECUTIVE = 3      # Require 3 consecutive detections before displa
 OBJECT_LABEL_VOTE_WINDOW = 10   # Rolling label vote window for stability
 OBJECT_EXCLUDED_CLASSES = {0}   # YOLO class IDs to exclude (0=person)
 MOTION_THRESHOLD = 25.0         # Frame diff threshold for motion
+OBJECT_IDLE_SKIP_CYCLES = 3     # Skip YOLO briefly when scene is stable
 
 # ── Vision (GPT-4o on-demand) ────────────────────────────────────
 VISION_MODEL = "gpt-4o"
 VISION_RATE_LIMIT_S = 5.0       # Min seconds between GPT-4o Vision calls
 VISION_MAX_TOKENS = 300
+TOOL_EXECUTION_TIMEOUT_S = 10.0
+TOOL_DEBOUNCE_WINDOW_S = 2.5
 
 # ── Memory ────────────────────────────────────────────────────────
 EMBEDDING_MODEL = "text-embedding-3-small"
@@ -80,6 +83,8 @@ AUTO_LEARN_QUALITY_GATE = 0.55  # Min detection confidence for auto-learning
 # ── API Framework ─────────────────────────────────────────────────
 APIS_DIR = BASE_DIR / "apis"
 API_DEFAULT_TIMEOUT_S = 10.0
+SHUTDOWN_TIMEOUT_S = 5.0
+RUNTIME_PROFILE_PATH = DATA_DIR / "runtime_profile.json"
 
 # ── Voice Model ──────────────────────────────────────────────────
 VOICE_MODEL = "ash"             # alloy, echo, fable, onyx, nova, shimmer, ash

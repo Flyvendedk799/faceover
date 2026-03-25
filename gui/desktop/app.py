@@ -9,6 +9,7 @@ runs on dedicated QThreads so the GUI stays responsive.
 import logging
 import sys
 import threading
+from enum import Enum
 from queue import Full, Queue
 from typing import List, Optional
 
@@ -49,6 +50,7 @@ from core.events import (
     EventBus,
 )
 from core.face.pipeline import FacePipeline
+from core.runtime_profile import RuntimeProfile, collect_startup_diagnostics
 from core.types import MotionEvent, ObjectDetection, TrackedFace
 from core.vision.object_tracker import ObjectTracker
 from core.voice import VoiceManager
@@ -56,6 +58,13 @@ from gui.desktop.camera import CameraThread
 from gui.desktop.main_window import MainWindow
 
 logger = logging.getLogger(__name__)
+
+
+class AppState(str, Enum):
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
 
 
 # ── Thread-safe bridge for EventBus → GUI ────────────────────────
@@ -84,7 +93,7 @@ class _VoiceEventBridge(QObject):
     user_transcript = pyqtSignal(str)        # user speech text
     ai_highlight = pyqtSignal(str, str, str) # label, region, color
     ai_notification = pyqtSignal(str, str)   # text, color
-    label_override = pyqtSignal(str, str)    # yolo_label, custom_label
+    label_override = pyqtSignal(str, str, str)    # yolo_label, custom_label, track_id
 
 
 # ── Face + object processor thread ────────────────────────────────
@@ -112,6 +121,7 @@ class FaceProcessorThread(QThread):
     objects_ready = pyqtSignal(list)
     motion_ready = pyqtSignal(object)  # MotionEvent or None
     face_identified = pyqtSignal(object)  # TrackedFace (newly recognized)
+    perf_ready = pyqtSignal(str, float)
 
     def __init__(
         self,
@@ -199,7 +209,11 @@ class FaceProcessorThread(QThread):
 
                 try:
                     # ── Face pipeline (every frame) ───────────────────
+                    import time as _time
+                    _t0 = _time.perf_counter()
                     faces = self._pipeline.process_frame(frame)
+                    self.perf_ready.emit("face_ms", (_time.perf_counter() - _t0) * 1000.0)
+                    self.perf_ready.emit("queue", float(self._queue.qsize()))
                     self.faces_ready.emit(faces)
 
                     # ── Check for newly recognized faces ──────────────
@@ -221,7 +235,10 @@ class FaceProcessorThread(QThread):
                     and self._frame_count % OBJECT_DETECT_INTERVAL == 3
                 ):
                     try:
+                        import time as _time
+                        _t0 = _time.perf_counter()
                         raw_objects = self._object_detector.detect(frame)
+                        self.perf_ready.emit("yolo_ms", (_time.perf_counter() - _t0) * 1000.0)
                         if raw_objects:
                             labels = [f"{o.label}({o.confidence:.2f})" for o in raw_objects]
                             logger.debug("YOLO raw: %s", ", ".join(labels))
@@ -248,6 +265,7 @@ class FaceProcessorThread(QThread):
                         logger.exception("Motion detection error")
         finally:
             self._running = False
+            self._det_pool.shutdown(wait=True, cancel_futures=True)
             logger.info("Face processor thread stopped")
 
     @property
@@ -290,6 +308,8 @@ class FaceVoiceApp:
         # Current frame storage (thread-safe via lock).
         self._current_frame: Optional[np.ndarray] = None
         self._frame_lock = threading.Lock()
+        self._runtime_profile = RuntimeProfile()
+        self._state = AppState.STARTING
 
     # ── public API ────────────────────────────────────────────────
 
@@ -307,6 +327,7 @@ class FaceVoiceApp:
             self._init_subsystems()
             self._connect_signals()
             self._start_threads()
+            self._state = AppState.RUNNING
 
             self._window.show()  # type: ignore[union-attr]
             logger.info("FaceVoice desktop app started")
@@ -356,8 +377,9 @@ class FaceVoiceApp:
 
         # Camera capture thread — auto-detect best camera.
         available_cams = CameraThread.enumerate_cameras(max_check=5)
+        preferred_cam = self._runtime_profile.get("preferred_camera_index")
         if available_cams:
-            cam_index = available_cams[0]  # use first available
+            cam_index = preferred_cam if preferred_cam in available_cams else available_cams[0]
             if 0 not in available_cams:
                 logger.warning(
                     "Default camera 0 not available. Using camera %d.", cam_index
@@ -365,7 +387,24 @@ class FaceVoiceApp:
         else:
             cam_index = 0  # fallback, will retry in camera thread
             logger.warning("No cameras detected — will retry on startup.")
-        self._camera = CameraThread(camera_index=cam_index)
+        diag = collect_startup_diagnostics(
+            available_cameras=available_cams,
+            chosen_camera=cam_index,
+            repository_path=DB_PATH,
+            has_api_key=bool(OPENAI_API_KEY and OPENAI_API_KEY != "your-api-key-here"),
+        )
+        for key, value in diag.items():
+            logger.info("startup.%s=%s", key, value)
+        self._runtime_profile.set("last_runtime_provider", diag["runtime.provider"])
+        if diag["runtime.provider"] == "cpu":
+            self._runtime_profile.set("performance_mode", "safe")
+        self._runtime_profile.save()
+        self._camera = CameraThread(
+            camera_index=cam_index,
+            width=int(self._runtime_profile.get("camera_width", 640)),
+            height=int(self._runtime_profile.get("camera_height", 480)),
+            target_fps=int(self._runtime_profile.get("camera_fps", 30)),
+        )
 
         # ── Object detector ───────────────────────────────────────
         try:
@@ -536,6 +575,7 @@ class FaceVoiceApp:
 
         # Processor -> EventBus (motion detection results).
         self._processor.motion_ready.connect(self._on_motion_detected)
+        self._processor.perf_ready.connect(self._window._hud.set_perf_timing)
 
         # ── Thread-safe bridge: EventBus → Qt signals → GUI ──────────
         #
@@ -625,7 +665,8 @@ class FaceVoiceApp:
         self._sub_tokens.append(self._event_bus.subscribe(
             AI_LABEL_OVERRIDE,
             lambda d: self._bridge.label_override.emit(
-                d.get("yolo_label", ""), d.get("custom_label", "")) if d else None))
+                d.get("yolo_label", ""), d.get("custom_label", ""),
+                d.get("track_id", "")) if d else None))
 
         # Internal: when a person is saved/associated via voice, update the
         # live tracker faces AND the pipeline's matcher so the HUD shows
@@ -749,6 +790,8 @@ class FaceVoiceApp:
             return
         logger.info("Switching to camera %d", camera_index)
         self._camera.switch_camera(camera_index)
+        self._runtime_profile.set("preferred_camera_index", camera_index)
+        self._runtime_profile.save()
         if self._window is not None:
             self._window.update_camera_status(f"camera {camera_index}")
 
@@ -757,6 +800,7 @@ class FaceVoiceApp:
     def _shutdown(self) -> None:
         """Cleanly stop all threads and release resources."""
         logger.info("Shutting down FaceVoice desktop app...")
+        self._state = AppState.STOPPING
 
         # 1. Stop voice pipeline first (graceful WebSocket close).
         if self._voice is not None:
@@ -816,6 +860,7 @@ class FaceVoiceApp:
             except Exception:
                 logger.exception("Error closing repository")
 
+        self._state = AppState.STOPPED
         logger.info("Shutdown complete")
 
 
