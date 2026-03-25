@@ -1,0 +1,21 @@
+{
+    "name": "time_utils",
+    "description": "Get current date, time, and timezone information",
+    "base_url": "",
+    "endpoints": [
+        {
+            "name": "get_current_time",
+            "description": "Get the current local date and time",
+            "method": "LOCAL",
+            "handler": "current_time",
+            "parameters": {}
+        },
+        {
+            "name": "get_current_date",
+            "description": "Get the current date in a readable format",
+            "method": "LOCAL",
+            "handler": "current_date",
+            "parameters": {}
+        }
+    ]
+}

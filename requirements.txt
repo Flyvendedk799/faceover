@@ -1,0 +1,26 @@
+# Face recognition
+insightface>=0.7.3
+onnxruntime>=1.17.0
+opencv-python>=4.9.0
+numpy>=1.26.0
+
+# Voice
+websockets>=12.0
+pyaudio>=0.2.14
+sounddevice>=0.4.6
+
+# AI
+openai>=1.50.0
+
+# GUI
+PyQt6>=6.6.0
+
+# Vision
+ultralytics>=8.1.0
+
+# API framework
+httpx>=0.27.0
+
+# Utilities
+python-dotenv>=1.0.0
+pydantic>=2.5.0

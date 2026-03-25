@@ -1,0 +1,23 @@
+{
+    "name": "web_search",
+    "description": "Search the web for information",
+    "base_url": "https://api.search.brave.com/res/v1",
+    "auth": {
+        "type": "header",
+        "key": "X-Subscription-Token",
+        "value_env": "BRAVE_API_KEY"
+    },
+    "rate_limit_per_min": 10,
+    "endpoints": [
+        {
+            "name": "search_web",
+            "description": "Search the web for a query and get results",
+            "method": "GET",
+            "path": "/web/search",
+            "parameters": {
+                "q": {"type": "string", "description": "Search query", "required": true},
+                "count": {"type": "integer", "description": "Number of results (1-20)", "required": false}
+            }
+        }
+    ]
+}
