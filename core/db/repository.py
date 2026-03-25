@@ -141,6 +141,15 @@ CREATE TABLE IF NOT EXISTS class_accuracy (
     total_count   INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS object_gallery (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    label       TEXT    NOT NULL,
+    embedding   BLOB    NOT NULL,
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_object_gallery_label ON object_gallery(label);
+
 CREATE INDEX IF NOT EXISTS idx_memories_person ON memories(person_id);
 CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at DESC);
@@ -321,13 +330,30 @@ class FaceRepository:
                 raise
 
     def get_all_known_objects(self) -> list:
-        """Return all known object mappings as (yolo_label, custom_name) tuples."""
+        """Return startup-safe object mappings as (yolo_label, custom_name) tuples.
+
+        Multiple YOLO classes CAN map to the same custom name (e.g. both
+        'cup' and 'bottle' → 'Coca-Cola Can').  But each YOLO class only
+        gets ONE custom name — the most recently/frequently used.
+        """
         with self._lock:
             try:
                 rows = self._conn.execute(
-                    "SELECT yolo_label, custom_name FROM known_objects"
+                    """SELECT yolo_label, custom_name, times_seen, last_seen
+                       FROM known_objects
+                       ORDER BY times_seen DESC, last_seen DESC, id DESC"""
                 ).fetchall()
-                return [(r["yolo_label"], r["custom_name"]) for r in rows]
+                # Deduplicate by yolo_label — keep the highest-ranked row
+                # (already sorted by times_seen DESC).
+                chosen: dict[str, tuple[str, str]] = {}
+                for row in rows:
+                    yolo = (row["yolo_label"] or "").strip().lower()
+                    custom = (row["custom_name"] or "").strip()
+                    if not yolo or not custom:
+                        continue
+                    if yolo not in chosen:
+                        chosen[yolo] = (row["yolo_label"], custom)
+                return list(chosen.values())
             except sqlite3.Error:
                 logger.exception("Database error in get_all_known_objects")
                 return []
@@ -347,6 +373,60 @@ class FaceRepository:
                 return None
             except sqlite3.Error:
                 return None
+
+    # --------------------------------------------------------- object gallery (CLIP)
+
+    def save_object_gallery(self, label: str, embedding: np.ndarray) -> int:
+        """Save a CLIP object embedding to the gallery.
+
+        Parameters
+        ----------
+        label : str
+            The object name/label.
+        embedding : np.ndarray
+            CLIP image embedding vector (float32).
+
+        Returns
+        -------
+        int
+            The new ``object_gallery.id``.
+        """
+        with self._lock:
+            try:
+                blob = embedding.astype(np.float32).tobytes()
+                with self._conn:
+                    cur = self._conn.execute(
+                        """INSERT INTO object_gallery (label, embedding)
+                           VALUES (?, ?)""",
+                        (label, blob),
+                    )
+                logger.debug("Saved CLIP gallery embedding for '%s'", label)
+                return cur.lastrowid  # type: ignore[return-value]
+            except sqlite3.Error:
+                logger.exception("Database error in save_object_gallery")
+                raise
+
+    def get_all_object_gallery(self) -> List[Tuple[str, np.ndarray]]:
+        """Return all CLIP gallery embeddings as (label, embedding) tuples.
+
+        Returns
+        -------
+        list of (label, embedding)
+            *embedding* is a 1-D ``float32`` NumPy array.
+        """
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    "SELECT label, embedding FROM object_gallery ORDER BY label, id"
+                ).fetchall()
+                results: List[Tuple[str, np.ndarray]] = []
+                for row in rows:
+                    emb = np.frombuffer(row["embedding"], dtype=np.float32).copy()
+                    results.append((row["label"], emb))
+                return results
+            except sqlite3.Error:
+                logger.exception("Database error in get_all_object_gallery")
+                return []
 
     # -------------------------------------------------------------- relationships
 

@@ -256,6 +256,33 @@ TOOL_ANALYZE_IMAGE = {
     },
 }
 
+TOOL_IDENTIFY_OBJECT = {
+    "type": "function",
+    "name": "identify_object",
+    "description": (
+        "Identify or summarize the currently focused object, or a specific tracked object, "
+        "using the current scene state. Use this before saving or renaming an object."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "track_id": {
+                "type": "string",
+                "description": "Optional tracked object id to inspect directly.",
+            },
+            "label": {
+                "type": "string",
+                "description": "Optional label hint for object lookup.",
+            },
+            "region": {
+                "type": "string",
+                "description": "Optional region hint such as left, center, or right.",
+            },
+        },
+        "required": [],
+    },
+}
+
 TOOL_HIGHLIGHT_OBJECT = {
     "type": "function",
     "name": "highlight_object",
@@ -272,6 +299,10 @@ TOOL_HIGHLIGHT_OBJECT = {
             "label": {
                 "type": "string",
                 "description": "Short label for the highlight (e.g. 'Pepsi Can', 'Your Phone').",
+            },
+            "track_id": {
+                "type": "string",
+                "description": "Optional tracked object id to highlight directly.",
             },
             "region": {
                 "type": "string",
@@ -329,7 +360,7 @@ TOOL_SAVE_OBJECT = {
         "properties": {
             "yolo_label": {
                 "type": "string",
-                "description": "The generic YOLO class (e.g. 'bottle', 'cup', 'cell phone').",
+                "description": "Optional generic YOLO class (e.g. 'bottle', 'cup', 'cell phone').",
             },
             "custom_name": {
                 "type": "string",
@@ -339,8 +370,16 @@ TOOL_SAVE_OBJECT = {
                 "type": "string",
                 "description": "Optional notes about the object.",
             },
+            "track_id": {
+                "type": "string",
+                "description": "Optional live tracked object id to bind immediately.",
+            },
+            "persistence": {
+                "type": "string",
+                "description": "Rename durability: 'track_only' or 'persistent_alias'.",
+            },
         },
-        "required": ["yolo_label", "custom_name"],
+        "required": ["custom_name"],
     },
 }
 
@@ -409,6 +448,7 @@ ALL_TOOLS: List[Dict[str, Any]] = [
     TOOL_DESCRIBE_SCENE,
     TOOL_GET_OBJECTS,
     TOOL_ANALYZE_IMAGE,
+    TOOL_IDENTIFY_OBJECT,
     TOOL_HIGHLIGHT_OBJECT,
     TOOL_SHOW_NOTIFICATION,
     TOOL_SAVE_OBJECT,
@@ -492,6 +532,7 @@ class ToolExecutor:
         get_frame: Optional[Callable[[], Optional[np.ndarray]]] = None,
         on_highlight: Optional[Callable] = None,
         on_notification: Optional[Callable] = None,
+        clip_recognizer: Optional[Any] = None,
     ) -> None:
         self._repo = repository
         self._get_scene = get_scene
@@ -503,6 +544,7 @@ class ToolExecutor:
         self._on_highlight = on_highlight
         self._on_notification = on_notification
         self._on_label_override: Optional[Callable] = None
+        self._clip_recognizer = clip_recognizer
 
         self._call_times: deque[float] = deque(maxlen=30)
         self._max_calls_per_second: float = 10.0
@@ -520,6 +562,7 @@ class ToolExecutor:
             "describe_scene": self._handle_describe_scene,
             "get_objects": self._handle_get_objects,
             "analyze_image": self._handle_analyze_image,
+            "identify_object": self._handle_identify_object,
             "highlight_object": self._handle_highlight_object,
             "show_notification": self._handle_show_notification,
             "save_object": self._handle_save_object,
@@ -861,7 +904,14 @@ class ToolExecutor:
         for obj in scene.objects:
             results.append({
                 "label": obj.label,
+                "display_label": obj.display_label or obj.label,
+                "source_label": obj.source_label or obj.label,
                 "confidence": round(obj.confidence, 2),
+                "track_id": obj.track_id,
+                "identity_status": obj.identity_status,
+                "focus_score": round(obj.focus_score, 2),
+                "persistence_scope": obj.persistence_scope,
+                "is_focus": obj.is_focus,
                 "position": {
                     "x1": obj.bbox.x1,
                     "y1": obj.bbox.y1,
@@ -870,6 +920,32 @@ class ToolExecutor:
                 },
             })
         return json.dumps({"objects": results, "count": len(results)})
+
+    def _handle_identify_object(
+        self,
+        track_id: str = "",
+        label: str = "",
+        region: str = "",
+    ) -> str:
+        obj = self._resolve_object_reference(track_id=track_id, label=label, region=region)
+        if obj is None:
+            return json.dumps({"error": "No matching object found."})
+        return json.dumps({
+            "track_id": obj.track_id,
+            "label": obj.label,
+            "display_label": obj.display_label or obj.label,
+            "source_label": obj.source_label or obj.label,
+            "identity_status": obj.identity_status,
+            "focus_score": round(obj.focus_score, 2),
+            "persistence_scope": obj.persistence_scope,
+            "is_focus": obj.is_focus,
+            "position": {
+                "x1": obj.bbox.x1,
+                "y1": obj.bbox.y1,
+                "x2": obj.bbox.x2,
+                "y2": obj.bbox.y2,
+            },
+        })
 
     def _handle_analyze_image(self, question: str) -> str:
         if self._scene_analyzer is None:
@@ -947,20 +1023,18 @@ class ToolExecutor:
     # ── Object memory tools ─────────────────────────────────────────────
 
     # YOLO classes that often get confused with each other.
+    # Only truly confusable YOLO classes (cans get mis-classified between these).
     _YOLO_SIMILAR_CLASSES = {
-        "bottle": ["cup", "wine glass", "cell phone"],
-        "cup": ["bottle", "wine glass", "cell phone"],
-        "wine glass": ["cup", "bottle"],
-        "cell phone": ["remote", "mouse"],
-        "mouse": ["cell phone", "remote"],
-        "remote": ["cell phone", "mouse"],
-        "laptop": ["tv", "keyboard"],
+        "bottle": ["cup"],
+        "cup": ["bottle"],
+        "cell phone": ["remote"],
+        "remote": ["cell phone"],
     }
 
     def _handle_save_object(
         self,
-        yolo_label: str,
-        custom_name: str,
+        yolo_label: str = "",
+        custom_name: str = "",
         notes: str = "",
         track_id: str = "",
         persistence: str = "persistent_alias",
@@ -1247,11 +1321,16 @@ class ToolExecutor:
                     return obj
 
         candidates = list(scene.objects)
+        focused = [obj for obj in candidates if getattr(obj, "is_focus", False)]
+        if focused and not label and not region:
+            return max(focused, key=lambda obj: obj.focus_score or obj.confidence)
+
         if label:
             label_l = label.lower()
             matching = [
                 obj for obj in candidates
                 if label_l in obj.label.lower() or label_l in (obj.source_label or "").lower()
+                or label_l in (obj.display_label or "").lower()
             ]
             if matching:
                 candidates = matching
@@ -1268,7 +1347,7 @@ class ToolExecutor:
             if regional:
                 candidates = regional
 
-        return max(candidates, key=lambda obj: obj.confidence)
+        return max(candidates, key=lambda obj: (obj.focus_score, obj.confidence))
 
     @staticmethod
     def _zone_names(obj) -> set[str]:
@@ -1302,3 +1381,134 @@ class ToolExecutor:
         if len(cleaned.split()) > 3:
             return None
         return cleaned
+
+    def _resolve_save_target(
+        self,
+        *,
+        yolo_label: str,
+        track_id: str = "",
+    ):
+        scene = self._get_scene()
+        if track_id:
+            return self._resolve_object_reference(track_id=track_id)
+
+        requested = yolo_label.strip().lower()
+        exact = [
+            obj for obj in scene.objects
+            if requested == (obj.source_label or obj.label).lower()
+            or requested == obj.label.lower()
+        ]
+        if exact:
+            return max(exact, key=lambda obj: obj.confidence)
+
+        if len(scene.objects) == 1:
+            return scene.objects[0]
+
+        centered = [
+            obj for obj in scene.objects
+            if "center" in self._zone_names(obj) or "middle" in self._zone_names(obj)
+        ]
+        if len(centered) == 1:
+            return centered[0]
+
+        return max(scene.objects, key=lambda obj: obj.confidence) if scene.objects else None
+
+    def _handle_save_object(
+        self,
+        yolo_label: str = "",
+        custom_name: str = "",
+        notes: str = "",
+        track_id: str = "",
+        persistence: str = "persistent_alias",
+    ) -> str:
+        validated_name = self._validate_object_name(custom_name)
+        if validated_name is None:
+            return json.dumps({"error": "That object name is too ambiguous to save safely."})
+
+        try:
+            resolved_obj = self._resolve_save_target(
+                yolo_label=yolo_label,
+                track_id=track_id,
+            )
+            effective_track_id = track_id
+            effective_label = yolo_label.strip().lower()
+            if resolved_obj is not None:
+                effective_track_id = resolved_obj.track_id or effective_track_id
+                effective_label = (resolved_obj.source_label or resolved_obj.label).strip().lower()
+
+            if persistence == "track_only" and not effective_track_id:
+                return json.dumps({"error": "track_id is required for track_only saves."})
+
+            obj_id = None
+            if persistence != "track_only":
+                obj_id = self._repo.save_known_object(effective_label, validated_name, notes)
+                try:
+                    self._repo.save_correction(
+                        effective_label,
+                        validated_name,
+                        context="save_object",
+                    )
+                except Exception:
+                    logger.debug("Failed to save object correction", exc_info=True)
+
+            if self._on_label_override is not None:
+                try:
+                    if effective_track_id:
+                        self._on_label_override(
+                            effective_label,
+                            validated_name,
+                            effective_track_id,
+                        )
+                    else:
+                        self._on_label_override(effective_label, validated_name)
+                except Exception:
+                    logger.debug("Failed to apply live object label override", exc_info=True)
+
+            # ── CLIP: save embedding to gallery for future recognition ──
+            clip_saved = False
+            if self._clip_recognizer is not None and self._get_frame is not None and resolved_obj is not None:
+                try:
+                    frame = self._get_frame()
+                    if frame is not None:
+                        bbox = resolved_obj.bbox
+                        h, w = frame.shape[:2]
+                        x1 = max(0, bbox.x1)
+                        y1 = max(0, bbox.y1)
+                        x2 = min(w, bbox.x2)
+                        y2 = min(h, bbox.y2)
+                        if x2 - x1 >= 10 and y2 - y1 >= 10:
+                            crop = frame[y1:y2, x1:x2]
+                            embedding = self._clip_recognizer.get_embedding(crop)
+                            if embedding is not None:
+                                self._clip_recognizer.save_to_gallery(validated_name, embedding)
+                                clip_saved = True
+                                logger.info("CLIP embedding saved for '%s'", validated_name)
+                except Exception:
+                    logger.debug("Failed to save CLIP embedding for '%s'", validated_name, exc_info=True)
+
+            if effective_label != yolo_label.strip().lower():
+                logger.info(
+                    "Resolved save_object label mismatch: requested=%s actual=%s track=%s",
+                    yolo_label,
+                    effective_label,
+                    effective_track_id or "-",
+                )
+            logger.info(
+                "Saved object: '%s' -> '%s' (id=%s, track=%s, clip=%s)",
+                effective_label,
+                validated_name,
+                obj_id,
+                effective_track_id or "-",
+                clip_saved,
+            )
+            return json.dumps({
+                "success": True,
+                "object_id": obj_id,
+                "saved_label": effective_label,
+                "track_id": effective_track_id,
+                "clip_saved": clip_saved,
+                "message": f"Saved '{validated_name}'.",
+            })
+        except Exception as exc:
+            logger.exception("save_object failed")
+            return json.dumps({"error": f"Failed to save object: {exc}"})

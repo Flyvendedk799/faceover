@@ -111,3 +111,40 @@ class TestObjectExpiry:
         for _ in range(20):
             result = t.update([])
         assert len(result) == 0  # expired
+
+
+class TestFocusBehavior:
+    def test_centered_object_becomes_focus(self):
+        t = ObjectTracker()
+        for i in range(3):
+            t.update([
+                _obj("cup", x1=250 + i, y1=150, x2=360 + i, y2=320),
+                _obj("chair", x1=20, y1=120, x2=150, y2=340),
+            ])
+        result = t.update([
+            _obj("cup", x1=254, y1=150, x2=364, y2=320),
+            _obj("chair", x1=20, y1=120, x2=150, y2=340),
+        ])
+        focused = next(obj for obj in result if obj.is_focus)
+        assert focused.source_label == "cup"
+        assert focused.track_id == t.get_focus_track_id()
+
+    def test_boost_track_changes_focus(self):
+        t = ObjectTracker()
+        for i in range(3):
+            t.update([
+                _obj("cup", x1=250 + i, y1=150, x2=360 + i, y2=320),
+                _obj("bottle", x1=410, y1=150, x2=520, y2=330),
+            ])
+        result = t.update([
+            _obj("cup", x1=255, y1=150, x2=365, y2=320),
+            _obj("bottle", x1=410, y1=150, x2=520, y2=330),
+        ])
+        bottle_track = next(obj.track_id for obj in result if obj.source_label == "bottle")
+        t.boost_track(bottle_track, amount=0.8)
+        result = t.update([
+            _obj("cup", x1=257, y1=150, x2=367, y2=320),
+            _obj("bottle", x1=412, y1=150, x2=522, y2=330),
+        ])
+        focused = next(obj for obj in result if obj.is_focus)
+        assert focused.track_id == bottle_track

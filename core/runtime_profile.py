@@ -39,6 +39,9 @@ class RuntimeProfile:
             loaded = json.loads(self._path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 self._data.update(loaded)
+            # Upgrade old low-FPS defaults so newer builds can request 60fps again.
+            if int(self._data.get("camera_fps", 0) or 0) < config.CAMERA_FPS:
+                self._data["camera_fps"] = config.CAMERA_FPS
         except Exception:
             logger.debug("Failed to load runtime profile", exc_info=True)
 

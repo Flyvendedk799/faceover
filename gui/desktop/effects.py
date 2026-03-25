@@ -649,11 +649,23 @@ class ObjectLabel:
     """
 
     def __init__(self, obj: ObjectDetection) -> None:
-        self._label = f"{obj.label} {int(obj.confidence * 100)}%"
+        display_label = obj.display_label or obj.label
+        if obj.identity_status == "confirmed":
+            prefix = "LOCK"
+        elif obj.is_focus:
+            prefix = "FOCUS"
+        elif obj.identity_status == "candidate":
+            prefix = "MAYBE"
+        else:
+            prefix = ""
+        label_bits = [bit for bit in (prefix, display_label, f"{int(obj.confidence * 100)}%") if bit]
+        self._label = " ".join(label_bits)
         self._bbox = obj.bbox
         self._cx, self._cy = obj.bbox.center
-        # Brighter at higher confidence.
-        self._alpha = max(0.4, min(1.0, obj.confidence))
+        self._is_focus = obj.is_focus
+        self._identity_status = obj.identity_status
+        # Brighter at higher confidence, with extra emphasis for focus.
+        self._alpha = max(0.4, min(1.0, obj.confidence + (0.18 if obj.is_focus else 0.0)))
 
     # ---- API ----------------------------------------------------------
 
@@ -663,11 +675,16 @@ class ObjectLabel:
     def draw(self, frame: np.ndarray) -> None:
         b = self._bbox
         x1, y1, x2, y2 = b.x1, b.y1, b.x2, b.y2
-        color = _dim_color(HUD_ACCENT, self._alpha)
+        if self._is_focus:
+            color = _dim_color(HUD_PRIMARY, self._alpha)
+        elif self._identity_status == "confirmed":
+            color = _dim_color((136, 255, 0), self._alpha)
+        else:
+            color = _dim_color(HUD_ACCENT, self._alpha)
 
         # Corner brackets (like face reticles but thinner).
         cl = max(6, min(b.width, b.height) // 5)
-        t = 1
+        t = 2 if self._is_focus else 1
         cv2.line(frame, (x1, y1), (x1 + cl, y1), color, t, cv2.LINE_AA)
         cv2.line(frame, (x1, y1), (x1, y1 + cl), color, t, cv2.LINE_AA)
         cv2.line(frame, (x2, y1), (x2 - cl, y1), color, t, cv2.LINE_AA)

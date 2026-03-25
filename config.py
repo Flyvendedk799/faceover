@@ -20,7 +20,7 @@ TEXT_MODEL = "gpt-4o-mini"
 CAMERA_INDEX = 0
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
-CAMERA_FPS = 30
+CAMERA_FPS = 60
 
 # ── Face Detection ─────────────────────────────────────────────────
 FACE_DETECT_INTERVAL = 5          # Run full detection every N frames

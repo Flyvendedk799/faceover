@@ -112,7 +112,11 @@ class VoiceManager:
 
     def stop(self) -> None:
         with self._shutdown_lock:
-            if not self._running:
+            if (
+                not self._running
+                and self._thread is None
+                and self._loop is None
+            ):
                 return
 
             self._running = False
@@ -122,8 +126,13 @@ class VoiceManager:
                         self._shutdown_async(), self._loop
                     )
                     future.result(timeout=config.SHUTDOWN_TIMEOUT_S)
+                except concurrent.futures.TimeoutError:
+                    logger.error(
+                        "Graceful voice shutdown exceeded %.1fs timeout",
+                        config.SHUTDOWN_TIMEOUT_S,
+                    )
                 except Exception:
-                    logger.exception("Graceful voice shutdown timed out")
+                    logger.exception("Graceful voice shutdown failed")
 
             if self._thread is not None:
                 self._thread.join(timeout=config.SHUTDOWN_TIMEOUT_S)
@@ -197,6 +206,7 @@ class VoiceManager:
         self._session.on_tool_call = self._on_session_tool_call
         self._session.on_connected = self._on_session_connected
         self._session.on_disconnected = self._on_session_disconnected
+        self._session.on_error = self._on_session_error
         self._session.on_speech_started = self._on_voice_speaking_started
         self._session.on_speech_ended = self._on_voice_speaking_ended
         self._session.on_input_speech_started = self._on_barge_in
@@ -236,9 +246,13 @@ class VoiceManager:
             await self._session.connect()
             await self._session.update_session(initial_prompt, merged_tools)
         except Exception as exc:
-            logger.exception("Failed to initialise Realtime session")
             self._bus.publish(VOICE_DISCONNECTED)
-            raise exc
+            self._bus.publish(
+                AI_NOTIFICATION,
+                {"text": "Voice unavailable: realtime connection failed", "color": "amber"},
+            )
+            logger.warning("Realtime session unavailable during startup: %s", exc)
+            return
 
         self._capture.start()
         self._tasks = [
@@ -264,6 +278,17 @@ class VoiceManager:
         if self._capture is not None:
             self._capture.stop()
 
+        if self._session is not None:
+            try:
+                await asyncio.wait_for(
+                    self._session.disconnect(),
+                    timeout=max(1.0, config.SHUTDOWN_TIMEOUT_S / 2),
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Realtime disconnect timed out during shutdown")
+            except Exception:
+                logger.debug("Realtime disconnect failed during shutdown", exc_info=True)
+
         if self._tool_call_queue is not None:
             try:
                 self._tool_call_queue.put_nowait(None)
@@ -283,12 +308,6 @@ class VoiceManager:
         other_tasks = [task for task in self._tasks if task is not current]
         if other_tasks:
             await asyncio.gather(*other_tasks, return_exceptions=True)
-
-        if self._session is not None:
-            try:
-                await self._session.disconnect()
-            except Exception:
-                logger.debug("Realtime disconnect failed during shutdown", exc_info=True)
 
         if self._playback is not None:
             self._playback.stop()
@@ -456,6 +475,36 @@ class VoiceManager:
         self._bus.publish(VOICE_DISCONNECTED)
         self._bus.publish(AI_NOTIFICATION, {"text": text, "color": color})
         logger.info("Voice session disconnected")
+
+    def _on_session_error(self, message: str) -> None:
+        msg = (message or "Unknown voice error").strip()
+        lowered = msg.lower()
+        if "insufficient_quota" in lowered or "exceeded your current quota" in lowered:
+            self._running = False
+            if self._capture is not None:
+                self._capture.stop()
+            if self._session is not None and self._loop is not None and self._loop.is_running():
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self._session.disconnect(), self._loop
+                    )
+                except Exception:
+                    logger.debug("Failed to disconnect realtime session after quota error", exc_info=True)
+            self._bus.publish(VOICE_DISCONNECTED)
+            self._bus.publish(
+                AI_NOTIFICATION,
+                {
+                    "text": "Voice unavailable: OpenAI quota exceeded",
+                    "color": "red",
+                },
+            )
+            logger.warning("Voice disabled because OpenAI quota is exhausted")
+            return
+
+        self._bus.publish(
+            AI_NOTIFICATION,
+            {"text": f"Voice error: {msg[:80]}", "color": "amber"},
+        )
 
     def _on_ai_label_override(
         self,

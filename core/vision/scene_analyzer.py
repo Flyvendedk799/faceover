@@ -50,6 +50,7 @@ class SceneAnalyzer:
         self._client: Optional[object] = None  # openai.OpenAI
         self._last_call: float = 0.0  # monotonic timestamp
         self._cached_result: Optional[str] = None
+        self._quota_exhausted: bool = False
 
     # ── public API ────────────────────────────────────────────────
 
@@ -71,6 +72,9 @@ class SceneAnalyzer:
         """
         if frame is None or frame.size == 0:
             return self._cached_result or ""
+
+        if self._quota_exhausted:
+            raise VisionError("OpenAI quota exhausted — skipping Vision call")
 
         # ── rate limit ────────────────────────────────────────────
         now = time.monotonic()
@@ -133,25 +137,31 @@ class SceneAnalyzer:
 
     def _call_vision_api(self, b64_image: str, prompt: str) -> str:
         """Synchronous GPT-4o Vision call (run from a worker thread)."""
-        response = self._openai_client.chat.completions.create(
-            model=self._model,
-            max_tokens=self._max_tokens,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:image/jpeg;base64,{b64_image}",
-                                "detail": "low",
+        import openai as _openai
+        try:
+            response = self._openai_client.chat.completions.create(
+                model=self._model,
+                max_tokens=self._max_tokens,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:image/jpeg;base64,{b64_image}",
+                                    "detail": "low",
+                                },
                             },
-                        },
-                    ],
-                }
-            ],
-        )
+                        ],
+                    }
+                ],
+            )
+        except _openai.RateLimitError:
+            # Quota exhausted — fail immediately, don't retry.
+            self._quota_exhausted = True
+            raise VisionError("OpenAI quota exhausted") from None
 
         choice = response.choices[0]
         text = choice.message.content or ""

@@ -53,7 +53,8 @@ class SceneContextManager:
 
         # Object detection state.
         self._objects: List[ObjectDetection] = []
-        self._prev_object_labels: Set[str] = set()
+        self._prev_object_signatures: Set[str] = set()
+        self._focused_object_track_id: Optional[str] = None
 
         # Motion detection state (keep last 5 events).
         self._motion_events: deque[MotionEvent] = deque(maxlen=5)
@@ -92,10 +93,21 @@ class SceneContextManager:
         Called when the object detector produces an update.
         """
         with self._lock:
-            current_labels = {obj.label for obj in objects}
-            if current_labels != self._prev_object_labels:
+            current_signatures = {
+                f"{obj.track_id or '-'}:{obj.source_label or obj.label}:{obj.display_label or obj.label}:{obj.identity_status}"
+                for obj in objects
+            }
+            focused_track_id = next(
+                (obj.track_id for obj in objects if getattr(obj, "is_focus", False) and obj.track_id),
+                None,
+            )
+            if (
+                current_signatures != self._prev_object_signatures
+                or focused_track_id != self._focused_object_track_id
+            ):
                 self._scene_changed = True
-            self._prev_object_labels = current_labels
+            self._prev_object_signatures = current_signatures
+            self._focused_object_track_id = focused_track_id
             self._objects = list(objects)
 
     def update_motion(self, event: MotionEvent) -> None:
@@ -174,4 +186,5 @@ class SceneContextManager:
             faces=copied_faces,
             objects=copied_objects,
             motion_events=copied_motion,
+            focused_object_track_id=self._focused_object_track_id,
         )

@@ -91,6 +91,8 @@ SCENE_UPDATED = "scene_updated"          # SceneState
 
 # Vision events
 OBJECTS_UPDATED = "objects_updated"      # list[ObjectDetection]
+OBJECT_FOCUSED = "object_focused"        # ObjectDetection
+OBJECT_ACTIVITY = "object_activity"      # ObjectActivity
 MOTION_DETECTED = "motion_detected"      # MotionEvent
 SCENE_DESCRIBED = "scene_described"      # SceneDescription
 

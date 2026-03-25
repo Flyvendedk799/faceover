@@ -75,6 +75,7 @@ class RealtimeSession:
         self.on_connected: Optional[LifecycleCallback] = None
         self.on_disconnected: Optional[LifecycleCallback] = None
         self.on_reconnect_failed: Optional[LifecycleCallback] = None
+        self.on_error: Optional[TextCallback] = None
 
         # User input transcription callback.
         self.on_user_transcript: Optional[TextCallback] = None
@@ -437,7 +438,14 @@ class RealtimeSession:
             if "no active response" in msg.lower():
                 logger.debug("Barge-in cancel: %s (harmless)", msg)
             else:
+                if (
+                    "insufficient_quota" in msg.lower()
+                    or "exceeded your current quota" in msg.lower()
+                ):
+                    self._should_run = False
                 logger.error("Realtime API error: %s", msg or event)
+                if self.on_error:
+                    _safe_call(self.on_error, msg or str(event))
 
         # Other events (rate_limits, etc.) are silently ignored.
 

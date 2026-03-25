@@ -116,11 +116,40 @@ class ObjectDetection:
     class_id: int = 0
     track_id: Optional[str] = None
     source_label: Optional[str] = None
+    display_label: Optional[str] = None
+    identity_status: str = "generic"
+    focus_score: float = 0.0
+    persistence_scope: str = "ephemeral"
+    last_confirmed_name: Optional[str] = None
+    is_focus: bool = False
+    notes: str = ""
 
     def __post_init__(self) -> None:
         self.confidence = max(0.0, min(1.0, self.confidence))
         if self.source_label is None:
             self.source_label = self.label
+        if self.display_label is None:
+            self.display_label = self.label
+        self.focus_score = max(0.0, min(1.0, self.focus_score))
+
+
+@dataclass
+class ObjectReference:
+    """Shared object reference used by tools and UI actions."""
+    track_id: str = ""
+    label: str = ""
+    region: str = ""
+    source: str = ""
+
+
+@dataclass
+class ObjectActivity:
+    """Activity event for object-related assistant timeline entries."""
+    kind: str
+    summary: str
+    track_id: Optional[str] = None
+    status: str = "info"
+    timestamp: datetime = field(default_factory=datetime.now)
 
 
 @dataclass
@@ -186,6 +215,7 @@ class SceneState:
     objects: list[ObjectDetection] = field(default_factory=list)
     motion_events: list[MotionEvent] = field(default_factory=list)
     scene_description: Optional[str] = None
+    focused_object_track_id: Optional[str] = None
     timestamp: datetime = field(default_factory=datetime.now)
 
     @property
@@ -258,10 +288,22 @@ class SceneState:
         # Objects (with spatial zones)
         if self.objects:
             obj_parts = []
+            focused_label = None
             for obj in self.objects:
                 zone = self._zone(obj.bbox)
-                obj_parts.append(f"{obj.label} ({zone})")
+                display = obj.display_label or obj.label
+                source = obj.source_label or obj.label
+                if obj.is_focus:
+                    focused_label = display
+                if display != source:
+                    obj_parts.append(
+                        f"{display} [{source}] ({zone}, {obj.identity_status})"
+                    )
+                else:
+                    obj_parts.append(f"{display} ({zone}, {obj.identity_status})")
             sections.append("Objects visible: " + ", ".join(obj_parts))
+            if focused_label:
+                sections.append(f"Focused object: {focused_label}")
 
         # Motion
         if self.motion_events:

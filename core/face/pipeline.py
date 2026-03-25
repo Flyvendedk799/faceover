@@ -175,9 +175,9 @@ class FacePipeline:
         # 2. Update the tracker with new detections.
         active, new_faces, lost_faces = self.tracker.update(detections)
 
-        if detections:
+        if new_faces or lost_faces:
             logger.debug(
-                "Detection: %d faces detected, %d active tracks, %d new, %d lost",
+                "Detection: %d faces, %d tracks, %d new, %d lost",
                 len(detections), len(active), len(new_faces), len(lost_faces),
             )
 

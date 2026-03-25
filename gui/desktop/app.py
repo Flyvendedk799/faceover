@@ -6,12 +6,14 @@ All heavy processing (camera capture, face recognition, object detection)
 runs on dedicated QThreads so the GUI stays responsive.
 """
 
+import asyncio
 import logging
 import sys
 import threading
+import time
 from enum import Enum
 from queue import Full, Queue
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import concurrent.futures
 
@@ -21,6 +23,7 @@ from PyQt6.QtWidgets import QApplication
 
 from config import (
     APIS_DIR,
+    CAMERA_FPS,
     DB_PATH,
     EMBEDDING_MODEL,
     FACE_DETECT_INTERVAL,
@@ -40,6 +43,8 @@ from core.events import (
     AI_TOOL_RESULT,
     FACES_UPDATED,
     MIC_LEVEL,
+    OBJECT_ACTIVITY,
+    OBJECT_FOCUSED,
     MOTION_DETECTED,
     OBJECTS_UPDATED,
     VOICE_CONNECTED,
@@ -51,7 +56,7 @@ from core.events import (
 )
 from core.face.pipeline import FacePipeline
 from core.runtime_profile import RuntimeProfile, collect_startup_diagnostics
-from core.types import MotionEvent, ObjectDetection, TrackedFace
+from core.types import MotionEvent, ObjectActivity, ObjectDetection, TrackedFace
 from core.vision.object_tracker import ObjectTracker
 from core.voice import VoiceManager
 from gui.desktop.camera import CameraThread
@@ -94,6 +99,8 @@ class _VoiceEventBridge(QObject):
     ai_highlight = pyqtSignal(str, str, str) # label, region, color
     ai_notification = pyqtSignal(str, str)   # text, color
     label_override = pyqtSignal(str, str, str)    # yolo_label, custom_label, track_id
+    object_focused = pyqtSignal(object)
+    object_activity = pyqtSignal(object)
 
 
 # ── Face + object processor thread ────────────────────────────────
@@ -242,9 +249,9 @@ class FaceProcessorThread(QThread):
                         if raw_objects:
                             labels = [f"{o.label}({o.confidence:.2f})" for o in raw_objects]
                             logger.debug("YOLO raw: %s", ", ".join(labels))
-                        # Vision Agent: apply learned corrections + routing.
+                        # Vision Agent: apply learned corrections + CLIP + routing.
                         if self._vision_agent is not None:
-                            raw_objects = self._vision_agent.process_detections(raw_objects)
+                            raw_objects = self._vision_agent.process_detections(raw_objects, frame=frame)
                         stable_objects = self._obj_tracker.update(raw_objects)
                         self.objects_ready.emit(stable_objects)
                         # Run pending verification in background.
@@ -310,6 +317,11 @@ class FaceVoiceApp:
         self._frame_lock = threading.Lock()
         self._runtime_profile = RuntimeProfile()
         self._state = AppState.STARTING
+        self._focused_object: Optional[ObjectDetection] = None
+        self._seen_object_tracks: set[str] = set()
+        self._latest_objects: list[ObjectDetection] = []
+        self._last_focus_signature: Optional[str] = None
+        self._auto_focus_inspections: dict[str, float] = {}
 
     # ── public API ────────────────────────────────────────────────
 
@@ -403,7 +415,7 @@ class FaceVoiceApp:
             camera_index=cam_index,
             width=int(self._runtime_profile.get("camera_width", 640)),
             height=int(self._runtime_profile.get("camera_height", 480)),
-            target_fps=int(self._runtime_profile.get("camera_fps", 30)),
+            target_fps=int(self._runtime_profile.get("camera_fps", CAMERA_FPS)),
         )
 
         # ── Object detector ───────────────────────────────────────
@@ -486,6 +498,19 @@ class FaceVoiceApp:
         else:
             logger.warning("No API key -- scene analyzer disabled")
 
+        # ── CLIP recognizer (lazy-loaded, used by VisionAgent) ────
+        self._clip_recognizer = None
+        try:
+            from core.vision.clip_recognizer import CLIPRecognizer
+
+            self._clip_recognizer = CLIPRecognizer(
+                repository=self._repository,
+            )
+            logger.info("CLIPRecognizer created (model loads lazily on first use)")
+        except Exception:
+            logger.exception("Failed to create CLIPRecognizer -- running without CLIP")
+            self._clip_recognizer = None
+
         # ── Vision Agent (agentic object perception) ─────────────
         try:
             from core.agents import VisionAgent
@@ -494,6 +519,7 @@ class FaceVoiceApp:
                 repository=self._repository,
                 scene_analyzer=self._scene_analyzer,
                 get_frame=self._get_current_frame,
+                clip_recognizer=self._clip_recognizer,
             )
             # Wire into the processor thread.
             self._processor._vision_agent = self._vision_agent
@@ -587,6 +613,7 @@ class FaceVoiceApp:
 
         # Give MainWindow a reference to the ObjectTracker for label overrides.
         self._window._obj_tracker_ref = self._processor.object_tracker
+        self._window._on_object_action = self._handle_object_action
 
         # Wire camera switching.
         self._window._on_camera_switch = self._switch_camera
@@ -620,6 +647,10 @@ class FaceVoiceApp:
             self._window.show_ai_notification)
         self._bridge.label_override.connect(
             self._window.set_object_label_override)
+        self._bridge.object_focused.connect(
+            self._window.update_focused_object)
+        self._bridge.object_activity.connect(
+            self._window.append_object_activity)
 
         # Subscribe EventBus events → bridge signal emissions.
         # These lambdas run on the voice thread but only emit Qt signals
@@ -667,6 +698,12 @@ class FaceVoiceApp:
             lambda d: self._bridge.label_override.emit(
                 d.get("yolo_label", ""), d.get("custom_label", ""),
                 d.get("track_id", "")) if d else None))
+        self._sub_tokens.append(self._event_bus.subscribe(
+            OBJECT_FOCUSED,
+            lambda obj: self._bridge.object_focused.emit(obj) if obj else None))
+        self._sub_tokens.append(self._event_bus.subscribe(
+            OBJECT_ACTIVITY,
+            lambda activity: self._bridge.object_activity.emit(activity) if activity else None))
 
         # Internal: when a person is saved/associated via voice, update the
         # live tracker faces AND the pipeline's matcher so the HUD shows
@@ -770,8 +807,53 @@ class FaceVoiceApp:
         Args:
             objects: Latest detected objects from YOLO.
         """
+        previous_focus_id = self._focused_object.track_id if self._focused_object else None
+        previous_ids = {obj.track_id for obj in self._latest_objects if obj.track_id}
+        self._latest_objects = list(objects)
+        current_ids = {obj.track_id for obj in objects if obj.track_id}
+
+        for obj in objects:
+            if obj.track_id and obj.track_id not in self._seen_object_tracks:
+                self._seen_object_tracks.add(obj.track_id)
+                self._publish_object_activity(
+                    "detected",
+                    f"Detected {obj.display_label or obj.label}",
+                    track_id=obj.track_id,
+                )
+
+        lost_ids = previous_ids - current_ids
+        for track_id in sorted(lost_ids):
+            self._publish_object_activity(
+                "lost",
+                f"Tracking lost for {track_id}",
+                track_id=track_id,
+                status="warning",
+            )
+
+        focused = next((obj for obj in objects if getattr(obj, "is_focus", False)), None)
+        if focused is None and objects:
+            focused = max(objects, key=lambda obj: (obj.focus_score, obj.confidence))
+        focus_signature = self._focus_signature(focused)
+        self._focused_object = focused
+
         if self._event_bus is not None:
             self._event_bus.publish(OBJECTS_UPDATED, objects)
+            if focused is not None and focus_signature != self._last_focus_signature:
+                self._event_bus.publish(OBJECT_FOCUSED, focused)
+                self._publish_object_activity(
+                    "focused",
+                    f"Focused {focused.display_label or focused.label}",
+                    track_id=focused.track_id,
+                )
+                self._auto_inspect_focused_object(focused)
+            elif focused is None and previous_focus_id:
+                self._publish_object_activity(
+                    "focus_cleared",
+                    "No object currently in focus",
+                    track_id=previous_focus_id,
+                    status="warning",
+                )
+            self._last_focus_signature = focus_signature
 
     def _on_motion_detected(self, event: MotionEvent) -> None:
         """Forward motion events to the EventBus.
@@ -794,6 +876,343 @@ class FaceVoiceApp:
         self._runtime_profile.save()
         if self._window is not None:
             self._window.update_camera_status(f"camera {camera_index}")
+
+    def _publish_object_activity(
+        self,
+        kind: str,
+        summary: str,
+        *,
+        track_id: Optional[str] = None,
+        status: str = "info",
+    ) -> None:
+        """Publish a typed object activity event to the event bus."""
+        if self._event_bus is None:
+            return
+        self._event_bus.publish(
+            OBJECT_ACTIVITY,
+            ObjectActivity(kind=kind, summary=summary, track_id=track_id, status=status),
+        )
+
+    def _get_object_by_track(self, track_id: str) -> Optional[ObjectDetection]:
+        """Return the latest tracked object for a track id."""
+        for obj in self._latest_objects:
+            if obj.track_id == track_id:
+                return obj
+        return None
+
+    def _describe_object_locally(self, obj: ObjectDetection) -> str:
+        """Build a quick local explanation for the focused object."""
+        label = obj.display_label or obj.label
+        generic = obj.source_label or obj.label
+        confidence = int(obj.confidence * 100)
+        zone = self._zone_name(obj)
+        if label != generic:
+            return (
+                f"This looks like {label}. "
+                f"Generic detector class: {generic}. "
+                f"Confidence {confidence}% near the {zone} of the frame."
+            )
+        return (
+            f"This looks like {label} with about {confidence}% confidence "
+            f"near the {zone} of the frame."
+        )
+
+    @staticmethod
+    def _zone_name(obj: ObjectDetection) -> str:
+        """Return a readable zone name for an object."""
+        from core.types import SceneState
+
+        return SceneState._zone(obj.bbox)
+
+    @staticmethod
+    def _focus_signature(obj: Optional[ObjectDetection]) -> Optional[str]:
+        """Return a stable signature for the current focus object."""
+        if obj is None:
+            return None
+        return "|".join(
+            [
+                obj.track_id or "",
+                obj.source_label or obj.label,
+                obj.display_label or obj.label,
+                obj.identity_status,
+            ]
+        )
+
+    def _auto_inspect_focused_object(self, obj: ObjectDetection) -> None:
+        """Automatically explain the focused object when it changes meaningfully."""
+        signature = self._focus_signature(obj)
+        if signature is None:
+            return
+        now = time.monotonic()
+        last = self._auto_focus_inspections.get(signature, 0.0)
+        if now - last < 4.0:
+            return
+        self._auto_focus_inspections[signature] = now
+
+        local_summary = self._describe_object_locally(obj)
+        self._publish_object_activity(
+            "auto_focus",
+            local_summary,
+            track_id=obj.track_id,
+        )
+        if self._event_bus is not None:
+            self._event_bus.publish(
+                AI_NOTIFICATION,
+                {"text": local_summary[:180], "color": "cyan"},
+            )
+
+    def _run_scene_analysis_for_object(self, obj: ObjectDetection, prompt: str) -> None:
+        """Run scene analysis in a background thread and publish the result."""
+        if self._scene_analyzer is None:
+            self._publish_object_activity(
+                "verified",
+                self._describe_object_locally(obj),
+                track_id=obj.track_id,
+            )
+            if self._event_bus is not None:
+                self._event_bus.publish(
+                    AI_NOTIFICATION,
+                    {"text": self._describe_object_locally(obj), "color": "cyan"},
+                )
+            return
+
+        frame = self._get_current_frame()
+        if frame is None:
+            self._publish_object_activity(
+                "verification_failed",
+                "No camera frame available for object analysis.",
+                track_id=obj.track_id,
+                status="error",
+            )
+            return
+
+        def _worker() -> None:
+            loop: Optional[asyncio.AbstractEventLoop] = None
+            try:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                result = loop.run_until_complete(self._scene_analyzer.analyze(frame, prompt))
+            except Exception as exc:
+                logger.debug("Object scene analysis failed", exc_info=True)
+                self._publish_object_activity(
+                    "verification_failed",
+                    f"Vision verification unavailable: {exc}",
+                    track_id=obj.track_id,
+                    status="warning",
+                )
+                if self._event_bus is not None:
+                    self._event_bus.publish(
+                        AI_NOTIFICATION,
+                        {"text": self._describe_object_locally(obj), "color": "amber"},
+                    )
+            else:
+                summary = result.strip() or self._describe_object_locally(obj)
+                self._publish_object_activity(
+                    "verified",
+                    summary,
+                    track_id=obj.track_id,
+                    status="success",
+                )
+                if self._event_bus is not None:
+                    self._event_bus.publish(
+                        AI_NOTIFICATION,
+                        {"text": summary[:180], "color": "green"},
+                    )
+            finally:
+                try:
+                    if loop is not None:
+                        loop.close()
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=_worker,
+            name="object-analysis",
+            daemon=True,
+        ).start()
+
+    def _handle_object_action(self, action: str, payload: dict[str, Any]) -> None:
+        """Handle dashboard quick actions against the focused object."""
+        track_id = str(payload.get("track_id") or "")
+        source_label = str(payload.get("source_label") or payload.get("label") or "").strip()
+        display_label = str(payload.get("label") or source_label).strip()
+        name = str(payload.get("name") or "").strip()
+
+        obj = self._get_object_by_track(track_id) if track_id else self._focused_object
+        if obj is None and action not in {"reject_save"}:
+            self._publish_object_activity(
+                "missing",
+                "That object is no longer visible.",
+                track_id=track_id or None,
+                status="warning",
+            )
+            return
+
+        tracker = self._processor.object_tracker if self._processor is not None else None
+
+        if action == "track_this" and obj is not None and tracker is not None:
+            tracker.boost_track(obj.track_id or "", amount=0.45)
+            self._focused_object = obj
+            if self._event_bus is not None:
+                self._event_bus.publish(OBJECT_FOCUSED, obj)
+                self._event_bus.publish(
+                    AI_NOTIFICATION,
+                    {"text": f"Tracking {obj.display_label or obj.label}", "color": "cyan"},
+                )
+            self._publish_object_activity(
+                "focused",
+                f"Locked focus on {obj.display_label or obj.label}",
+                track_id=obj.track_id,
+                status="success",
+            )
+            return
+
+        if action == "show_where" and obj is not None:
+            if self._event_bus is not None:
+                self._event_bus.publish(
+                    AI_HIGHLIGHT,
+                    {
+                        "label": obj.display_label or obj.label,
+                        "region": f"bbox:{obj.bbox.x1},{obj.bbox.y1},{obj.bbox.x2},{obj.bbox.y2}",
+                        "color": "green",
+                    },
+                )
+            self._publish_object_activity(
+                "focused",
+                f"Highlighted {obj.display_label or obj.label}",
+                track_id=obj.track_id,
+                status="success",
+            )
+            return
+
+        if action == "rename" and obj is not None and tracker is not None and name:
+            tracker.set_label_override(
+                source_label or (obj.source_label or obj.label),
+                name,
+                track_id=obj.track_id,
+                persistence_scope="session",
+            )
+            updated = self._get_object_by_track(obj.track_id or "") or obj
+            updated.display_label = name
+            updated.label = name
+            updated.identity_status = "candidate"
+            updated.persistence_scope = "session"
+            self._focused_object = updated
+            if self._event_bus is not None:
+                self._event_bus.publish(OBJECT_FOCUSED, updated)
+                self._event_bus.publish(
+                    AI_NOTIFICATION,
+                    {"text": f"Renamed live object to '{name}'", "color": "green"},
+                )
+            self._publish_object_activity(
+                "renamed",
+                f"Renamed {display_label} to {name} for this session",
+                track_id=obj.track_id,
+                status="success",
+            )
+            return
+
+        if action == "confirm_save" and tracker is not None and name:
+            effective_label = source_label or (obj.source_label if obj else "")
+            if not effective_label:
+                self._publish_object_activity(
+                    "save_failed",
+                    "Missing source label for object save.",
+                    track_id=track_id or None,
+                    status="error",
+                )
+                return
+            obj_id = None
+            try:
+                if self._repository is not None:
+                    obj_id = self._repository.save_known_object(effective_label.lower(), name, "")
+                    try:
+                        self._repository.save_correction(
+                            effective_label.lower(),
+                            name,
+                            context="ui_confirm_save",
+                        )
+                    except Exception:
+                        logger.debug("Failed to save object correction", exc_info=True)
+            except Exception:
+                logger.exception("Failed to persist saved object")
+                self._publish_object_activity(
+                    "save_failed",
+                    f"Couldn't save '{name}' right now.",
+                    track_id=track_id or None,
+                    status="error",
+                )
+                return
+
+            tracker.set_label_override(
+                effective_label,
+                name,
+                track_id=track_id or None,
+                persistence_scope="persistent",
+            )
+            updated = self._get_object_by_track(track_id) or obj
+            if updated is not None:
+                updated.display_label = name
+                updated.label = name
+                updated.identity_status = "confirmed"
+                updated.persistence_scope = "persistent"
+                updated.last_confirmed_name = name
+                self._focused_object = updated
+                if self._event_bus is not None:
+                    self._event_bus.publish(OBJECT_FOCUSED, updated)
+            if self._event_bus is not None:
+                self._event_bus.publish(
+                    AI_NOTIFICATION,
+                    {"text": f"Saved '{name}' for future sessions", "color": "green"},
+                )
+            self._publish_object_activity(
+                "saved",
+                f"Saved '{name}' as a persistent object name",
+                track_id=track_id or None,
+                status="success",
+            )
+            logger.info("UI-saved object '%s' on label '%s' (id=%s)", name, effective_label, obj_id)
+            return
+
+        if action == "reject_save":
+            self._publish_object_activity(
+                "rejected",
+                f"Cancelled save for '{name or display_label or 'object'}'",
+                track_id=track_id or None,
+                status="warning",
+            )
+            if self._event_bus is not None:
+                self._event_bus.publish(
+                    AI_NOTIFICATION,
+                    {"text": "Object save cancelled.", "color": "amber"},
+                )
+            return
+
+        if action in {"what_is_this", "retry_vision"} and obj is not None:
+            self._publish_object_activity(
+                "focused",
+                f"Inspecting {obj.display_label or obj.label}",
+                track_id=obj.track_id,
+            )
+            prompt = (
+                f"Identify the specific object at track {obj.track_id} in the current frame. "
+                f"The generic detector label is '{obj.source_label or obj.label}'. "
+                "Answer briefly with the most likely identity and visible evidence."
+            )
+            if action == "what_is_this" and self._scene_analyzer is None:
+                local_summary = self._describe_object_locally(obj)
+                if self._event_bus is not None:
+                    self._event_bus.publish(
+                        AI_NOTIFICATION,
+                        {"text": local_summary, "color": "cyan"},
+                    )
+                self._publish_object_activity(
+                    "verified",
+                    local_summary,
+                    track_id=obj.track_id,
+                )
+                return
+            self._run_scene_analysis_for_object(obj, prompt)
 
     # ── shutdown ─────────────────────────────────────────────────
 

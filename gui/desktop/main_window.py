@@ -7,30 +7,31 @@ conversation log panel showing recent AI interactions.
 import logging
 import time
 from collections import deque
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import cv2
 import numpy as np
 from PyQt6.QtCore import Qt, pyqtSlot
-from PyQt6.QtGui import QAction, QImage, QKeySequence, QPixmap, QFont, QColor, QPalette, QTextCursor
+from PyQt6.QtGui import QAction, QImage, QKeySequence, QPixmap, QFont, QColor, QPalette
 from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
-    QMenuBar,
     QMessageBox,
-    QPlainTextEdit,
+    QPushButton,
     QStatusBar,
     QVBoxLayout,
     QWidget,
 )
 
 from config import CAMERA_HEIGHT, CAMERA_WIDTH, WINDOW_TITLE
-from core.types import ObjectDetection, TrackedFace
+from core.types import ObjectActivity, ObjectDetection, TrackedFace
 from gui.desktop.hud import HudRenderer
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,9 @@ class MainWindow(QMainWindow):
         self._voice_connected = False
         self._voice_speaking = False
         self._fps = 0.0
+        self._focused_object: Optional[ObjectDetection] = None
+        self._pending_object_save: Optional[dict[str, str]] = None
+        self._latest_frame: Optional[np.ndarray] = None
 
         # Audio levels for HUD waveforms.
         self._mic_rms = 0.0
@@ -84,6 +88,7 @@ class MainWindow(QMainWindow):
 
         # Reference to the ObjectTracker for label overrides.
         self._obj_tracker_ref = None
+        self._on_object_action = None
 
         # FPS calculation state.
         self._frame_times: deque[float] = deque(maxlen=60)
@@ -121,37 +126,140 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         layout = QVBoxLayout(central)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
 
-        # Video feed label.
+        self._top_bar = QFrame()
+        self._top_bar.setStyleSheet(
+            "QFrame { background: #121a24; border: 1px solid #263342; border-radius: 10px; }"
+        )
+        top_layout = QHBoxLayout(self._top_bar)
+        top_layout.setContentsMargins(14, 10, 14, 10)
+        top_layout.setSpacing(16)
+
+        self._title_label = QLabel("FaceVoice Assistant")
+        self._title_label.setFont(QFont("Segoe UI Semibold", 14))
+        self._title_label.setStyleSheet("color: #f1f5f9;")
+        top_layout.addWidget(self._title_label)
+
+        top_layout.addStretch(1)
+
+        self._focus_summary = QLabel("Focus: waiting for object")
+        self._focus_summary.setStyleSheet("color: #8ecdf8;")
+        top_layout.addWidget(self._focus_summary)
+
+        self._voice_state_label = QLabel("Voice offline")
+        self._voice_state_label.setStyleSheet("color: #9ca3af;")
+        top_layout.addWidget(self._voice_state_label)
+
+        layout.addWidget(self._top_bar, stretch=0)
+
+        content_layout = QHBoxLayout()
+        content_layout.setSpacing(10)
+
+        left_panel = QFrame()
+        left_panel.setStyleSheet(
+            "QFrame { background: #0f141b; border: 1px solid #22303f; border-radius: 12px; }"
+        )
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(10, 10, 10, 10)
+        left_layout.setSpacing(10)
+
         self._video_label = QLabel()
         self._video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._video_label.setMinimumSize(self._display_width, self._display_height)
-        self._video_label.setStyleSheet("background-color: #111;")
-        layout.addWidget(self._video_label, stretch=1)
+        self._video_label.setStyleSheet("background-color: #0a0f14; border-radius: 10px;")
+        left_layout.addWidget(self._video_label, stretch=1)
 
-        # Conversation log panel.
-        self._conversation_box = QPlainTextEdit()
-        self._conversation_box.setReadOnly(True)
-        self._conversation_box.setMaximumHeight(180)
-        self._conversation_box.setPlaceholderText("AI conversation will appear here...")
-        self._conversation_box.setFont(QFont("Segoe UI", 11))
-        self._conversation_box.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self._conversation_box.setStyleSheet(
-            "QPlainTextEdit {"
-            "  background-color: #1a1a2e;"
-            "  color: #e0e0e0;"
-            "  border: none;"
-            "  border-top: 1px solid #333;"
-            "  padding: 8px;"
-            "}"
+        self._quick_actions = QFrame()
+        quick_layout = QHBoxLayout(self._quick_actions)
+        quick_layout.setContentsMargins(0, 0, 0, 0)
+        quick_layout.setSpacing(8)
+        self._action_buttons: dict[str, QPushButton] = {}
+        actions = [
+            ("What is this?", "what_is_this"),
+            ("Track this", "track_this"),
+            ("Save object", "save_object"),
+            ("Rename (session)", "rename"),
+            ("Retry vision", "retry_vision"),
+            ("Show where", "show_where"),
+            ("Confirm", "confirm_save"),
+            ("Not this", "reject_save"),
+        ]
+        for title, action in actions:
+            btn = QPushButton(title)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setMinimumHeight(38)
+            btn.setStyleSheet(
+                "QPushButton { background: #15202b; color: #e5eef7; border: 1px solid #2b3f52; "
+                "border-radius: 8px; padding: 6px 12px; }"
+                "QPushButton:hover { background: #1d2a37; }"
+                "QPushButton:disabled { color: #66717c; border-color: #1f2833; }"
+            )
+            btn.clicked.connect(lambda checked=False, a=action: self._handle_object_action(a))
+            self._action_buttons[action] = btn
+            quick_layout.addWidget(btn)
+        left_layout.addWidget(self._quick_actions, stretch=0)
+
+        right_panel = QFrame()
+        right_panel.setMinimumWidth(320)
+        right_panel.setMaximumWidth(420)
+        right_panel.setStyleSheet(
+            "QFrame { background: #111827; border: 1px solid #263342; border-radius: 12px; }"
         )
-        layout.addWidget(self._conversation_box, stretch=0)
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(12, 12, 12, 12)
+        right_layout.setSpacing(12)
 
-        # Set overall window size.
-        total_height = self._display_height + 180 + 30  # video + chat + statusbar
-        self.resize(max(800, self._display_width), total_height)
+        focus_title = QLabel("Focused Object")
+        focus_title.setFont(QFont("Segoe UI Semibold", 12))
+        focus_title.setStyleSheet("color: #f8fafc;")
+        right_layout.addWidget(focus_title)
+
+        self._focus_preview = QLabel("No preview")
+        self._focus_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._focus_preview.setMinimumHeight(150)
+        self._focus_preview.setStyleSheet(
+            "QLabel { background: #0b1220; color: #64748b; border: 1px dashed #334155; border-radius: 10px; }"
+        )
+        right_layout.addWidget(self._focus_preview)
+
+        self._focus_name_label = QLabel("Waiting for object")
+        self._focus_name_label.setFont(QFont("Segoe UI Semibold", 13))
+        self._focus_name_label.setStyleSheet("color: #f8fafc;")
+        right_layout.addWidget(self._focus_name_label)
+
+        self._focus_meta_label = QLabel("No tracked object yet")
+        self._focus_meta_label.setWordWrap(True)
+        self._focus_meta_label.setStyleSheet("color: #cbd5e1;")
+        right_layout.addWidget(self._focus_meta_label)
+
+        self._confirmation_banner = QLabel("")
+        self._confirmation_banner.setWordWrap(True)
+        self._confirmation_banner.setStyleSheet(
+            "QLabel { background: #172033; color: #f8fafc; border-radius: 8px; padding: 8px; }"
+        )
+        self._confirmation_banner.hide()
+        right_layout.addWidget(self._confirmation_banner)
+
+        activity_title = QLabel("Activity Timeline")
+        activity_title.setFont(QFont("Segoe UI Semibold", 12))
+        activity_title.setStyleSheet("color: #f8fafc;")
+        right_layout.addWidget(activity_title)
+
+        self._timeline_list = QListWidget()
+        self._timeline_list.setStyleSheet(
+            "QListWidget { background: #0b1220; color: #e2e8f0; border: 1px solid #243244; border-radius: 10px; }"
+            "QListWidget::item { border-bottom: 1px solid #172130; padding: 8px 6px; }"
+        )
+        right_layout.addWidget(self._timeline_list, stretch=1)
+
+        content_layout.addWidget(left_panel, stretch=3)
+        content_layout.addWidget(right_panel, stretch=1)
+        layout.addLayout(content_layout, stretch=1)
+
+        total_height = self._display_height + 140
+        self.resize(max(1180, self._display_width + 360), total_height)
 
     def _setup_status_bar(self) -> None:
         """Configure the bottom status bar."""
@@ -323,6 +431,7 @@ class MainWindow(QMainWindow):
         Args:
             frame: HxWx3 uint8 BGR image from the camera.
         """
+        self._latest_frame = frame.copy()
         # Track FPS.
         now = time.monotonic()
         self._frame_times.append(now)
@@ -378,6 +487,8 @@ class MainWindow(QMainWindow):
 
         self._current_pixmap = QPixmap.fromImage(q_image)
         self._video_label.setPixmap(self._current_pixmap)
+        if self._focused_object is not None:
+            self._refresh_focus_preview()
 
         # Update status bar.
         self._status_fps.setText(f"FPS: {self._fps:.0f}")
@@ -401,6 +512,10 @@ class MainWindow(QMainWindow):
         """
         self._objects = objects if objects else []
         self._objects_updated_at = time.monotonic()
+        focused = next((obj for obj in self._objects if getattr(obj, "is_focus", False)), None)
+        if focused is None and self._objects:
+            focused = max(self._objects, key=lambda obj: (obj.focus_score, obj.confidence))
+        self.update_focused_object(focused)
 
     @pyqtSlot(bool)
     def update_voice_status(self, connected: bool) -> None:
@@ -412,6 +527,7 @@ class MainWindow(QMainWindow):
         self._voice_connected = connected
         status_text = "Voice: connected" if connected else "Voice: disconnected"
         self._status_connection.setText(status_text)
+        self._voice_state_label.setText("Voice listening" if connected else "Voice offline")
 
         if connected:
             self._voice_status_label.setText("Voice: Listening")
@@ -483,55 +599,9 @@ class MainWindow(QMainWindow):
             role: Message role (e.g. "user", "assistant", "system").
             content: The message text.
         """
-        if role == "assistant":
-            # Accumulate streaming deltas into a single response line.
-            self._current_response += content
-
-            # Update the last line in-place instead of appending a new one.
-            if not self._current_response_dirty:
-                # First delta of a new response -- add a new line.
-                self._current_response_dirty = True
-                self._conversation.append(f"[AI] {self._current_response}")
-                self._conversation_box.appendPlainText(f"[AI] {self._current_response}")
-            else:
-                # Subsequent deltas -- replace the last line.
-                cursor = self._conversation_box.textCursor()
-                cursor.movePosition(QTextCursor.MoveOperation.End)
-                cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock,
-                                    QTextCursor.MoveMode.KeepAnchor)
-                cursor.removeSelectedText()
-                display_text = self._current_response
-                cursor.insertText(f"[AI] {display_text}")
-                # Update deque too
-                if self._conversation:
-                    self._conversation[-1] = f"[AI] {display_text}"
-        else:
-            # Non-assistant message -- finalize any in-progress response first.
-            self._finalize_response()
-
-            prefix_map = {"user": "You", "system": "System"}
-            prefix = prefix_map.get(role, role.capitalize())
-            line = f"[{prefix}] {content}"
-
-            self._conversation.append(line)
-            self._conversation_box.appendPlainText(line)
-
-        # Trim old lines if needed.
-        while len(self._conversation) > self._max_messages:
-            self._conversation.popleft()
-            cursor = self._conversation_box.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.Start)
-            cursor.movePosition(
-                QTextCursor.MoveOperation.Down,
-                QTextCursor.MoveMode.KeepAnchor,
-            )
-            cursor.removeSelectedText()
-            cursor.deletePreviousChar()
-
-        # Auto-scroll to the bottom.
-        scrollbar = self._conversation_box.verticalScrollBar()
-        if scrollbar is not None:
-            scrollbar.setValue(scrollbar.maximum())
+        prefix_map = {"assistant": "AI", "user": "You", "system": "System"}
+        prefix = prefix_map.get(role, role.capitalize())
+        self._append_timeline_item(prefix, content, "info")
 
     def _finalize_response(self) -> None:
         """Finalize the current streaming response."""
@@ -565,6 +635,7 @@ class MainWindow(QMainWindow):
         if args_summary:
             label = f"{label}: {args_summary[:40]}"
         self._hud.add_toast(label, icon=">", color=(255, 212, 0))  # cyan
+        self._append_timeline_item("Tool", label, "info")
 
     @pyqtSlot(str, str)
     def show_tool_result(self, tool_name: str, summary: str) -> None:
@@ -583,11 +654,13 @@ class MainWindow(QMainWindow):
             icon = "+"
         display = f"{summary[:50]}"
         self._hud.add_toast(display, icon=icon, color=color)
+        self._append_timeline_item("Tool", f"{tool_name}: {display}", "success" if not summary.startswith("Error") else "error")
 
     @pyqtSlot(str)
     def show_memory_activity(self, activity: str) -> None:
         """Show memory system activity on the HUD."""
         self._hud.add_toast(activity, icon="*", color=(255, 136, 0))  # blue
+        self._append_timeline_item("Memory", activity, "info")
 
     @pyqtSlot(str, str, str)
     def set_object_label_override(
@@ -641,6 +714,8 @@ class MainWindow(QMainWindow):
         }
         color = color_map.get(color_name, (255, 212, 0))
         self._hud.add_toast(text, icon="*", color=color)
+        status = "error" if color_name == "red" else "info"
+        self._append_timeline_item("Assist", text, status)
 
     def show_person_recognized(self, face) -> None:
         """Show a welcome toast and face info card when a known face appears."""
@@ -655,6 +730,140 @@ class MainWindow(QMainWindow):
         times_seen = getattr(face, "frame_count", 0)
         self._hud.show_face_card(name, times_seen, face.bbox)
 
+    @pyqtSlot(object)
+    def update_focused_object(self, obj: Optional[ObjectDetection]) -> None:
+        """Update the focused object card and quick-action target."""
+        self._focused_object = obj
+        self._refresh_focus_card()
+
+    @pyqtSlot(object)
+    def append_object_activity(self, activity: Optional[ObjectActivity]) -> None:
+        """Append an object-related timeline event."""
+        if activity is None:
+            return
+        self._append_timeline_item("Object", activity.summary, activity.status)
+
+    def _refresh_focus_card(self) -> None:
+        obj = self._focused_object
+        has_focus = obj is not None
+        for action in ("what_is_this", "track_this", "save_object", "rename", "retry_vision", "show_where"):
+            self._action_buttons[action].setEnabled(has_focus)
+
+        has_pending = self._pending_object_save is not None
+        self._action_buttons["confirm_save"].setEnabled(has_pending)
+        self._action_buttons["reject_save"].setEnabled(has_pending)
+
+        if obj is None:
+            self._focus_summary.setText("Focus: waiting for object")
+            self._focus_name_label.setText("Waiting for object")
+            self._focus_meta_label.setText("No tracked object yet")
+            self._focus_preview.setText("No preview")
+            self._focus_preview.setPixmap(QPixmap())
+            self._confirmation_banner.hide()
+            return
+
+        self._focus_summary.setText(f"Focus: {obj.display_label or obj.label}")
+        self._focus_name_label.setText(obj.display_label or obj.label)
+        self._focus_meta_label.setText(
+            f"Track {obj.track_id or '-'}\n"
+            f"Source: {obj.source_label or obj.label}\n"
+            f"Status: {obj.identity_status} | Scope: {obj.persistence_scope}\n"
+            f"Confidence: {obj.confidence:.2f} | Focus: {obj.focus_score:.2f}"
+        )
+        if has_pending:
+            pending_name = self._pending_object_save.get("name", "")
+            self._confirmation_banner.setText(
+                f"Ready to save '{pending_name}'. Confirm to persist it, or reject to cancel."
+            )
+            self._confirmation_banner.show()
+        else:
+            self._confirmation_banner.hide()
+        self._refresh_focus_preview()
+
+    def _refresh_focus_preview(self) -> None:
+        obj = self._focused_object
+        if obj is None or self._latest_frame is None:
+            return
+        frame = self._latest_frame
+        h, w = frame.shape[:2]
+        x1 = max(0, obj.bbox.x1)
+        y1 = max(0, obj.bbox.y1)
+        x2 = min(w, obj.bbox.x2)
+        y2 = min(h, obj.bbox.y2)
+        if x2 <= x1 or y2 <= y1:
+            return
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            return
+        preview = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        preview = cv2.resize(preview, (220, 140), interpolation=cv2.INTER_LINEAR)
+        q_image = QImage(
+            preview.data,
+            preview.shape[1],
+            preview.shape[0],
+            preview.shape[1] * preview.shape[2],
+            QImage.Format.Format_RGB888,
+        )
+        self._focus_preview.setPixmap(QPixmap.fromImage(q_image))
+        self._focus_preview.setText("")
+
+    def _append_timeline_item(self, category: str, text: str, status: str = "info") -> None:
+        if not text:
+            return
+        timestamp = time.strftime("%H:%M:%S")
+        item = QListWidgetItem(f"{timestamp}  [{category}] {text}")
+        if status == "error":
+            item.setForeground(QColor("#fda4af"))
+        elif status == "warning":
+            item.setForeground(QColor("#fde68a"))
+        elif status == "success":
+            item.setForeground(QColor("#86efac"))
+        else:
+            item.setForeground(QColor("#e2e8f0"))
+        self._timeline_list.addItem(item)
+        while self._timeline_list.count() > 80:
+            self._timeline_list.takeItem(0)
+        self._timeline_list.scrollToBottom()
+
+    def _handle_object_action(self, action: str) -> None:
+        if action in {"confirm_save", "reject_save"}:
+            payload = dict(self._pending_object_save or {})
+            if action == "reject_save":
+                self._pending_object_save = None
+                self._refresh_focus_card()
+            if self._on_object_action is not None:
+                self._on_object_action(action, payload)
+            return
+
+        obj = self._focused_object
+        if obj is None:
+            return
+
+        payload: dict[str, Any] = {
+            "track_id": obj.track_id or "",
+            "label": obj.display_label or obj.label,
+            "source_label": obj.source_label or obj.label,
+        }
+
+        if action in {"rename", "save_object"}:
+            name, ok = QInputDialog.getText(
+                self,
+                "Object Name",
+                "Name this object:",
+                text=obj.display_label or obj.label,
+            )
+            if not ok or not name.strip():
+                return
+            payload["name"] = name.strip()
+            if action == "save_object":
+                self._pending_object_save = payload
+                self._refresh_focus_card()
+                self._append_timeline_item("Object", f"Pending save for '{payload['name']}'", "info")
+                return
+
+        if self._on_object_action is not None:
+            self._on_object_action(action, payload)
+
     @pyqtSlot(str)
     def show_error(self, message: str) -> None:
         """Display an error in the status bar and conversation log.
@@ -665,3 +874,4 @@ class MainWindow(QMainWindow):
         logger.error("GUI error: %s", message)
         self._status_connection.setText(f"Error: {message}")
         self._status_connection.setStyleSheet("color: #ff6b6b; padding: 0 12px;")
+        self._append_timeline_item("Error", message, "error")

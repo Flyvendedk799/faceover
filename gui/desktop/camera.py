@@ -5,6 +5,7 @@ and emits them as PyQt signals for downstream processing and display.
 """
 
 import logging
+import os
 import time
 from typing import Optional
 
@@ -34,7 +35,7 @@ class CameraThread(QThread):
         camera.wait()
     """
 
-    frame_ready = pyqtSignal(np.ndarray)
+    frame_ready = pyqtSignal(object)
     error_occurred = pyqtSignal(str)
 
     def __init__(
@@ -153,13 +154,16 @@ class CameraThread(QThread):
     def _open_camera(self) -> bool:
         """Open the video capture device. Returns True on success."""
         try:
-            self._cap = cv2.VideoCapture(self._camera_index)
+            backend = cv2.CAP_DSHOW if os.name == "nt" and hasattr(cv2, "CAP_DSHOW") else cv2.CAP_ANY
+            self._cap = cv2.VideoCapture(self._camera_index, backend)
             if not self._cap.isOpened():
                 msg = f"Failed to open camera at index {self._camera_index}"
                 logger.error(msg)
                 self.error_occurred.emit(msg)
                 return False
 
+            if os.name == "nt" and hasattr(cv2, "VideoWriter_fourcc"):
+                self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._width)
             self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._height)
             self._cap.set(cv2.CAP_PROP_FPS, self._target_fps)
@@ -175,9 +179,10 @@ class CameraThread(QThread):
                 )
                 self._frame_interval = 1.0 / actual_fps
             logger.info(
-                "Camera opened  requested=%dx%d@%dfps  actual=%dx%d@%.0ffps",
+                "Camera opened  requested=%dx%d@%dfps  actual=%dx%d@%.0ffps  backend=%s",
                 self._width, self._height, self._target_fps,
                 actual_w, actual_h, actual_fps if actual_fps > 0 else self._target_fps,
+                "dshow" if backend == getattr(cv2, "CAP_DSHOW", None) else "default",
             )
             return True
 

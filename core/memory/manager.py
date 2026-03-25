@@ -498,7 +498,7 @@ class MemoryManager:
         transcript = "\n".join(recent_content)
 
         try:
-            client = self._embedder._client  # Reuse the OpenAI client.
+            client = self._embedder._client.with_options(max_retries=0, timeout=5.0)
             response = client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
@@ -518,6 +518,9 @@ class MemoryManager:
             )
             summary = (response.choices[0].message.content or "").strip()
             return summary
+        except openai.RateLimitError:
+            logger.warning("Skipping session summary generation because OpenAI quota is exhausted")
+            return ""
         except openai.OpenAIError:
             logger.exception("Session summary generation failed")
             return ""
